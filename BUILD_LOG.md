@@ -16,7 +16,7 @@
 ## Session
 
 - **Début de session** : 2026-12-25T16:14:18+01:00.
-- **Fin de session** : @@END_TIME@@ (durée totale : @@DURATION@@).
+- **Fin de session** : 2026-12-25T18:26:52+01:00 (durée totale : 2 h 12 min).
 - **Hôte** : Termux natif Android 15, aarch64, 8 cœurs, 3,6 Go de RAM, 38 Go libres, UID `u0_a360` non root.
 - **Outils** : `clang++` 21.1.8 (cible `aarch64-unknown-linux-android24`), `aapt2` 2.20-android-16.0.0_r4, `apksigner` 0.9, OpenJDK 21.0.13.1, `keytool`, `adb` 37.0.1, `python3` (bibliothèque standard uniquement), `llvm-readelf`, `unzip`. **`zipalign` absent** des dépôts Termux aarch64. **Gradle et Android Studio non utilisés.**
 - **Paquets installés pendant la session** : `aapt2`, `apksigner`, `openjdk-21`, `android-tools`, `mesa-dev`, `mesa` (Mesa sert au rendu hôte hors écran llvmpipe ; `libc++` et `ndk-sysroot 30` déjà présents).
@@ -66,12 +66,12 @@ Heures locales (UTC+1), issues des horodatages des journaux et des fichiers.
 - **18:16–18:17** — Auto-revue de la glue Android (et relecture de `save.cpp`) : correction d'une course potentielle sur `ANativeWindow` (référence conservée par `onNativeWindowCreated`/`onNativeWindowDestroyed`, acquise sous verrou par le thread de rendu avant usage) ; compilation Android de `android_entry.cpp` vérifiée sans avertissement. Dernier passage du harnais hôte après ces changements : **240 OK / 0 FAIL** (21,7 s) et 20 captures régénérées. Revue ciblée `@kimi-architect` relancée sur `android_entry.cpp` + `save.cpp`.
 - **18:18–18:24** — Reconstruction finale des 5 APK de jalon (0.5.0 à 18:19:59, 0.1.0 à 18:21:03, 0.2.0 à 18:22:05, 0.3.0 à 18:23:05, 0.4.0 à 18:24:06), 0 avertissement sur les 6 journaux de compilation, contrôles statiques complets sur les 5 APK.
 - **18:24–18:25** — Test de reproductibilité : rebuild de 0.5.0 (18:24:38 → 18:25:39) → SHA-256 identique. Vérification des 5 APK (signature v1+v2+v3, alignement, badging, manifeste, ELF).
-- **@@TAG_TIME@@** — Commits et tags annotés `v0.1.0` → `v0.5.0` (chacun sur le commit ajoutant son APK signé/aligné dans `releases/`).
-- **@@END_TIME@@** — Fin de session, rapport final.
+- **18:26** — Commits et tags annotés `v0.1.0` → `v0.5.0` (chacun sur le commit ajoutant son APK signé/aligné dans `releases/`).
+- **2026-12-25T18:26:52+01:00** — Fin de session, rapport final.
 
 ## Échecs et incidents notables
 
-- **Premier appel `@kimi-architect` échoué** : `Timed out waiting for response headers` (session `ses_d52375872ffeIOUykHlaIaqWhU`). Relancé avec une demande plus courte et ciblée (session `ses_d51e5adaaffe3MFvTe3Kh0nUas`). @@REVIEW@@
+- **Revues `@kimi-architect` sans réponse** : trois tentatives. (1) Session `ses_d52375872ffeIOUykHlaIaqWhU` : `Timed out waiting for response headers`. (2) Session `ses_d51e5adaaffe3MFvTe3Kh0nUas` (revue finale) : également expirée (`Timed out waiting for response headers`). (3) Session ciblée `ses_d51cbc96bffeecPs7Ou12lZKGh` sur `android_entry.cpp` + `save.cpp` relancée à 18:16 : également expirée (`Timed out waiting for response headers`). Revue manuelle équivalente effectuée à la place : lecture complète de la glue (fenêtre acquise/libérée par référence comptée, file d'entrée mutexée, jointures des threads, pas de course ni d'interblocage détectés ; seule correction appliquée : conservation d'une référence `ANativeWindow` dans `onNativeWindowCreated`/`onNativeWindowDestroyed`) et de `save.cpp` (lecture bornée, CRC vérifié avant désérialisation, fin de fichier stricte, nombre d'éditions/balises/liens plafonné, aucune allocation non bornée) : aucun constat bloquant.
 - **Police illisible** (atlas vide) : bug de repère dans `rasterizeCell`, détecté uniquement par l'inspection visuelle des captures ; corrigé et couvert par un test de glyphes.
 - **Icône Champignon-Lune manquante** : détectée par le test d'intégrité des atlas, ajoutée.
 - **Chaînage du Tissage bloqué** et **famine neutralisée par le dôme** : bugs de logique trouvés par les scénarios E2E, corrigés.
