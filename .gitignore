@@ -1,0 +1,6 @@
+.toolchain/
+build/
+tools/__pycache__/
+*.pyc
+*.o
+*.ppm

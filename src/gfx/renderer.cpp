@@ -1,0 +1,1038 @@
+#include "renderer.hpp"
+#include "textures.hpp"
+#include "font.hpp"
+#include "../core/items.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace aetheria {
+
+// ---------------------------------------------------------------------------
+// Camera
+// ---------------------------------------------------------------------------
+Vec3 CameraView::forward() const {
+    float cp = std::cos(pitch), sp = std::sin(pitch);
+    return normalize(Vec3{-std::sin(yaw) * cp, sp, -std::cos(yaw) * cp});
+}
+Vec3 CameraView::right() const {
+    return normalize(Vec3{std::cos(yaw), 0.0f, -std::sin(yaw)});
+}
+Vec3 CameraView::up() const {
+    return normalize(cross(right(), forward()));
+}
+
+// ---------------------------------------------------------------------------
+// Shaders
+// ---------------------------------------------------------------------------
+static const char* kWorldVS = R"GLSL(#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec2 aUV;
+layout(location=2) in vec3 aLight;
+uniform mat4 uViewProj;
+out vec2 vUV; out vec3 vLight; out vec3 vWorld;
+void main() {
+    vUV = aUV; vLight = aLight; vWorld = aPos;
+    gl_Position = uViewProj * vec4(aPos, 1.0);
+}
+)GLSL";
+
+static const char* kWorldFS = R"GLSL(#version 300 es
+precision mediump float;
+in vec2 vUV; in vec3 vLight; in vec3 vWorld;
+uniform sampler2D uAtlas;
+uniform vec3 uCamPos; uniform vec3 uFogColor;
+uniform float uFogStart, uFogEnd, uDay, uTime;
+uniform vec3 uDayAmbient, uNightTint;
+uniform int uMode;
+out vec4 o;
+void main() {
+    vec4 tex = texture(uAtlas, vUV);
+    if (uMode == 0 && tex.a < 0.35) discard;
+    float sky = clamp(vLight.y, 0.0, 1.0);
+    float blk = clamp(vLight.z, 0.0, 1.0);
+    float shade = vLight.x;
+    vec3 skyCol = mix(uNightTint, uDayAmbient, uDay) * (sky * sky * 0.72 + sky * 0.28);
+    vec3 blkCol = vec3(1.0, 0.76, 0.44) * (blk * 1.5) * (blk * 0.45 + 0.55);
+    vec3 light = max(skyCol, blkCol) + vec3(0.035, 0.04, 0.06);
+    vec3 col = tex.rgb * light * shade;
+    if (uMode == 1) {
+        float w = sin(vWorld.x * 1.2 + uTime * 1.6) * sin(vWorld.z * 1.05 - uTime * 1.25);
+        col += vec3(0.045, 0.08, 0.09) * w;
+    }
+    float dist = distance(vWorld, uCamPos);
+    float fog = clamp((dist - uFogStart) / max(1.0, uFogEnd - uFogStart), 0.0, 1.0);
+    fog = fog * fog * (3.0 - 2.0 * fog);
+    col = mix(col, uFogColor, fog);
+    float alpha = (uMode == 1) ? clamp(0.80 * tex.a + 0.12, 0.0, 0.92) : 1.0;
+    o = vec4(col, alpha);
+}
+)GLSL";
+
+static const char* kSkyVS = R"GLSL(#version 300 es
+layout(location=0) in vec2 aPos;
+out vec2 vPos;
+void main() { vPos = aPos; gl_Position = vec4(aPos, 0.999, 1.0); }
+)GLSL";
+
+static const char* kSkyFS = R"GLSL(#version 300 es
+precision mediump float;
+in vec2 vPos;
+uniform vec3 uFwd, uRight, uUp, uSunDir;
+uniform float uTanHalf, uAspect, uDay, uTime, uUnderwater;
+uniform vec3 uZenithDay, uHorizonDay, uZenithNight, uHorizonNight, uFogColor;
+out vec4 o;
+float hash13(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+void main() {
+    vec3 dir = normalize(uFwd + uRight * vPos.x * uTanHalf * uAspect + uUp * vPos.y * uTanHalf);
+    float h = dir.y;
+    vec3 zen = mix(uZenithNight, uZenithDay, uDay);
+    vec3 hor = mix(uHorizonNight, uHorizonDay, uDay);
+    float sunHeight = uSunDir.y;
+    float sunset = (1.0 - smoothstep(0.0, 0.38, abs(sunHeight))) * smoothstep(-0.30, 0.05, sunHeight);
+    vec2 dh = normalize(dir.xz + vec2(1e-5));
+    vec2 sh = normalize(uSunDir.xz + vec2(1e-5));
+    float towardSun = pow(max(dot(dh, sh), 0.0), 3.0);
+    hor = mix(hor, vec3(0.98, 0.52, 0.28), sunset * (0.25 + 0.60 * towardSun));
+    float t = pow(clamp(h, 0.0, 1.0), 0.55);
+    vec3 col = mix(hor, zen, t);
+    if (h < 0.0) col = mix(hor, uFogColor * 0.55, clamp(-h * 4.0, 0.0, 1.0));
+    // étoiles
+    float night = 1.0 - smoothstep(0.0, 0.35, uDay);
+    if (night > 0.01 && h > -0.05) {
+        vec3 sp = dir * 135.0;
+        vec3 cell = floor(sp);
+        vec3 f = fract(sp) - 0.5;
+        float hs = hash13(cell);
+        float star = smoothstep(0.9975, 1.0, hs) * smoothstep(0.40, 0.02, length(f));
+        float tw = 0.65 + 0.35 * sin(uTime * 2.3 + hs * 90.0);
+        col += vec3(0.82, 0.9, 1.0) * star * tw * night * smoothstep(-0.05, 0.15, h) * 1.6;
+    }
+    // soleil
+    float sd = max(dot(dir, uSunDir), 0.0);
+    float sunVis = smoothstep(-0.12, 0.02, sunHeight);
+    col += vec3(1.0, 0.82, 0.55) * (smoothstep(0.99955, 0.99985, sd) * 2.2 + pow(sd, 220.0) * 0.5 + pow(sd, 14.0) * 0.16) * sunVis;
+    // lune
+    float md = max(dot(dir, -uSunDir), 0.0);
+    float moonVis = 1.0 - smoothstep(-0.05, 0.2, sunHeight);
+    col += vec3(0.72, 0.84, 1.0) * (smoothstep(0.99965, 0.99988, md) * 1.8 + pow(md, 140.0) * 0.22 + pow(md, 16.0) * 0.06) * moonVis;
+    // nuages stylisés (bandes douces)
+    if (h > 0.02) {
+        vec2 cuv = dir.xz / (h + 0.18) * 1.25 + vec2(uTime * 0.006, 0.0);
+        float c = sin(cuv.x * 3.1) * sin(cuv.y * 2.3 + 1.3) + sin((cuv.x + cuv.y) * 1.7) * 0.6;
+        float cloud = smoothstep(0.75, 1.1, c) * smoothstep(0.02, 0.22, h) * 0.34;
+        vec3 cloudCol = mix(vec3(0.22, 0.26, 0.36), vec3(1.0, 0.97, 0.92), uDay);
+        col = mix(col, cloudCol, cloud);
+    }
+    col = mix(col, uFogColor, uUnderwater * 0.85);
+    col = col / (1.0 + col * 0.22);
+    o = vec4(col, 1.0);
+}
+)GLSL";
+
+static const char* kCubeVS = R"GLSL(#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+uniform mat4 uMVP, uModel;
+uniform mat3 uNormalMat;
+out vec3 vN; out vec3 vWorld;
+void main() {
+    vec4 w = uModel * vec4(aPos, 1.0);
+    vWorld = w.xyz; vN = uNormalMat * aNormal;
+    gl_Position = uMVP * w;
+}
+)GLSL";
+
+static const char* kCubeFS = R"GLSL(#version 300 es
+precision mediump float;
+in vec3 vN; in vec3 vWorld;
+uniform vec4 uColor;
+uniform vec3 uCamPos, uFogColor;
+uniform float uFogStart, uFogEnd, uDaylight;
+out vec4 o;
+void main() {
+    vec3 n = normalize(vN);
+    float diff = max(dot(n, normalize(vec3(0.45, 0.82, 0.35))), 0.0);
+    float shade = 0.55 + 0.33 * diff + 0.12 * n.y + 0.10 * (1.0 - abs(n.y));
+    vec3 light = mix(vec3(0.34, 0.38, 0.52), vec3(1.0, 0.97, 0.9), uDaylight);
+    vec3 col = uColor.rgb * light * shade;
+    float dist = distance(vWorld, uCamPos);
+    float fog = clamp((dist - uFogStart) / max(1.0, uFogEnd - uFogStart), 0.0, 1.0);
+    col = mix(col, uFogColor, fog * fog);
+    o = vec4(col, uColor.a);
+}
+)GLSL";
+
+static const char* kLineVS = R"GLSL(#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec4 aColor;
+uniform mat4 uMVP;
+out vec4 vColor;
+void main() { vColor = aColor; gl_Position = uMVP * vec4(aPos, 1.0); }
+)GLSL";
+
+static const char* kLineFS = R"GLSL(#version 300 es
+precision mediump float;
+in vec4 vColor; out vec4 o;
+void main() { o = vColor; }
+)GLSL";
+
+static const char* kUiVS = R"GLSL(#version 300 es
+layout(location=0) in vec2 aPos;
+layout(location=1) in vec2 aUV;
+layout(location=2) in vec4 aColor;
+uniform vec2 uScreen;
+out vec2 vUV; out vec4 vColor;
+void main() {
+    vec2 ndc = aPos / uScreen * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    gl_Position = vec4(ndc, 0.0, 1.0);
+    vUV = aUV; vColor = aColor;
+}
+)GLSL";
+
+static const char* kUiFS = R"GLSL(#version 300 es
+precision mediump float;
+uniform sampler2D uTex;
+in vec2 vUV; in vec4 vColor; out vec4 o;
+void main() { o = texture(uTex, vUV) * vColor; }
+)GLSL";
+
+// ---------------------------------------------------------------------------
+// Utilitaires
+// ---------------------------------------------------------------------------
+static inline uint32_t colR(uint32_t c) { return c & 0xFF; }
+static inline uint32_t colG(uint32_t c) { return (c >> 8) & 0xFF; }
+static inline uint32_t colB(uint32_t c) { return (c >> 16) & 0xFF; }
+static inline uint32_t colA(uint32_t c) { return (c >> 24) & 0xFF; }
+static inline uint32_t packF(float r, float g, float b, float a = 1.0f) {
+    return uint32_t(clampf(r, 0, 1) * 255) | (uint32_t(clampf(g, 0, 1) * 255) << 8) | (uint32_t(clampf(b, 0, 1) * 255) << 16) | (uint32_t(clampf(a, 0, 1) * 255) << 24);
+}
+static inline uint32_t mixColor(uint32_t a, uint32_t b, float t) {
+    t = clampf(t, 0, 1);
+    auto m = [&](uint32_t x, uint32_t y) { return uint32_t(float(x) * (1 - t) + float(y) * t); };
+    return m(colR(a), colR(b)) | (m(colG(a), colG(b)) << 8) | (m(colB(a), colB(b)) << 16) | (m(colA(a), colA(b)) << 24);
+}
+
+static std::vector<uint32_t> decodeUtf8(const std::string& s) {
+    std::vector<uint32_t> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        uint8_t c = uint8_t(s[i]);
+        uint32_t cp = '?'; size_t n = 1;
+        if (c < 0x80) { cp = c; n = 1; }
+        else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) { cp = ((c & 0x1F) << 6) | (uint8_t(s[i + 1]) & 0x3F); n = 2; }
+        else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) { cp = ((c & 0x0F) << 12) | ((uint8_t(s[i + 1]) & 0x3F) << 6) | (uint8_t(s[i + 2]) & 0x3F); n = 3; }
+        else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) { cp = ((c & 0x07) << 18) | ((uint8_t(s[i + 1]) & 0x3F) << 12) | ((uint8_t(s[i + 2]) & 0x3F) << 6) | (uint8_t(s[i + 3]) & 0x3F); n = 4; }
+        out.push_back(cp);
+        i += n;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Renderer
+// ---------------------------------------------------------------------------
+Renderer::Renderer() {}
+Renderer::~Renderer() {}
+
+GLuint Renderer::compile(GLenum type, const char* src) {
+    GLuint s = glCreateShader(type);
+    glShaderSource(s, 1, &src, nullptr);
+    glCompileShader(s);
+    GLint ok = 0; glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024]; glGetShaderInfoLog(s, sizeof(log), nullptr, log);
+        std::fprintf(stderr, "[GL] shader compile error: %s\n", log);
+        glDeleteShader(s); return 0;
+    }
+    return s;
+}
+
+GLuint Renderer::link(const char* vs, const char* fs) {
+    GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs);
+    if (!v || !f) { if (v) glDeleteShader(v); if (f) glDeleteShader(f); return 0; }
+    GLuint p = glCreateProgram();
+    glAttachShader(p, v); glAttachShader(p, f); glLinkProgram(p);
+    glDeleteShader(v); glDeleteShader(f);
+    GLint ok = 0; glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[1024]; glGetProgramInfoLog(p, sizeof(log), nullptr, log);
+        std::fprintf(stderr, "[GL] program link error: %s\n", log);
+        glDeleteProgram(p); return 0;
+    }
+    return p;
+}
+
+static GLuint makeTexture(const TextureData& data) {
+    GLuint t = 0; glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D, t);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, data.w, data.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data.rgba.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return t;
+}
+
+bool Renderer::init() {
+    worldProg_ = link(kWorldVS, kWorldFS);
+    skyProg_ = link(kSkyVS, kSkyFS);
+    cubeProg_ = link(kCubeVS, kCubeFS);
+    lineProg_ = link(kLineVS, kLineFS);
+    uiProg_ = link(kUiVS, kUiFS);
+    if (!worldProg_ || !skyProg_ || !cubeProg_ || !lineProg_ || !uiProg_) return false;
+
+    wu_.viewProj = glGetUniformLocation(worldProg_, "uViewProj");
+    wu_.camPos = glGetUniformLocation(worldProg_, "uCamPos");
+    wu_.atlas = glGetUniformLocation(worldProg_, "uAtlas");
+    wu_.day = glGetUniformLocation(worldProg_, "uDay");
+    wu_.fogColor = glGetUniformLocation(worldProg_, "uFogColor");
+    wu_.fogStart = glGetUniformLocation(worldProg_, "uFogStart");
+    wu_.fogEnd = glGetUniformLocation(worldProg_, "uFogEnd");
+    wu_.time = glGetUniformLocation(worldProg_, "uTime");
+    wu_.mode = glGetUniformLocation(worldProg_, "uMode");
+    wu_.dayAmbient = glGetUniformLocation(worldProg_, "uDayAmbient");
+    wu_.nightTint = glGetUniformLocation(worldProg_, "uNightTint");
+
+    su_.fwd = glGetUniformLocation(skyProg_, "uFwd"); su_.right = glGetUniformLocation(skyProg_, "uRight"); su_.up = glGetUniformLocation(skyProg_, "uUp");
+    su_.tanHalf = glGetUniformLocation(skyProg_, "uTanHalf"); su_.aspect = glGetUniformLocation(skyProg_, "uAspect");
+    su_.sunDir = glGetUniformLocation(skyProg_, "uSunDir"); su_.day = glGetUniformLocation(skyProg_, "uDay"); su_.time = glGetUniformLocation(skyProg_, "uTime");
+    su_.zenithDay = glGetUniformLocation(skyProg_, "uZenithDay"); su_.horizonDay = glGetUniformLocation(skyProg_, "uHorizonDay");
+    su_.zenithNight = glGetUniformLocation(skyProg_, "uZenithNight"); su_.horizonNight = glGetUniformLocation(skyProg_, "uHorizonNight");
+    su_.fog = glGetUniformLocation(skyProg_, "uFogColor"); su_.underwater = glGetUniformLocation(skyProg_, "uUnderwater");
+
+    cu_.mvp = glGetUniformLocation(cubeProg_, "uMVP"); cu_.model = glGetUniformLocation(cubeProg_, "uModel");
+    cu_.color = glGetUniformLocation(cubeProg_, "uColor"); cu_.normalMat = glGetUniformLocation(cubeProg_, "uNormalMat");
+    cu_.camPos = glGetUniformLocation(cubeProg_, "uCamPos"); cu_.fogColor = glGetUniformLocation(cubeProg_, "uFogColor");
+    cu_.fogStart = glGetUniformLocation(cubeProg_, "uFogStart"); cu_.fogEnd = glGetUniformLocation(cubeProg_, "uFogEnd");
+    cu_.daylight = glGetUniformLocation(cubeProg_, "uDaylight");
+    lu_.mvp = glGetUniformLocation(lineProg_, "uMVP");
+    uu_.screen = glGetUniformLocation(uiProg_, "uScreen"); uu_.tex = glGetUniformLocation(uiProg_, "uTex");
+
+    TextureData terrain, items, font;
+    buildTerrainAtlas(terrain);
+    buildItemAtlas(items);
+    buildFontAtlas(font);
+    atlasTex_ = makeTexture(terrain);
+    itemTex_ = makeTexture(items);
+    fontTex_ = makeTexture(font);
+    {
+        TextureData white; white.resize(1, 1);
+        white.rgba = {255, 255, 255, 255};
+        whiteTex_ = makeTexture(white);
+    }
+    buildCubeAndLineBuffers();
+    return true;
+}
+
+void Renderer::shutdown() {
+    if (worldProg_) glDeleteProgram(worldProg_);
+    if (skyProg_) glDeleteProgram(skyProg_);
+    if (cubeProg_) glDeleteProgram(cubeProg_);
+    if (lineProg_) glDeleteProgram(lineProg_);
+    if (uiProg_) glDeleteProgram(uiProg_);
+    worldProg_ = skyProg_ = cubeProg_ = lineProg_ = uiProg_ = 0;
+}
+
+void Renderer::buildCubeAndLineBuffers() {
+    // Triangle plein écran pour le ciel
+    const float tri[] = {-1, -1, 3, -1, -1, 3};
+    glGenVertexArrays(1, &skyVao_); glGenBuffers(1, &skyVbo_);
+    glBindVertexArray(skyVao_); glBindBuffer(GL_ARRAY_BUFFER, skyVbo_);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(tri), tri, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, nullptr);
+
+    // Cube unité [0,1]^3 avec normales par face
+    struct CV { float x, y, z, nx, ny, nz; };
+    std::vector<CV> cv;
+    auto face = [&](float nx, float ny, float nz, float a[3], float b[3], float c[3], float d[3]) {
+        const float* q[4] = {a, b, c, d};
+        const int idx[6] = {0, 1, 2, 0, 2, 3};
+        for (int i : idx) cv.push_back({q[i][0], q[i][1], q[i][2], nx, ny, nz});
+    };
+    float p000[3] = {0, 0, 0}, p100[3] = {1, 0, 0}, p010[3] = {0, 1, 0}, p110[3] = {1, 1, 0};
+    float p001[3] = {0, 0, 1}, p101[3] = {1, 0, 1}, p011[3] = {0, 1, 1}, p111[3] = {1, 1, 1};
+    face(1, 0, 0, p100, p101, p111, p110);
+    face(-1, 0, 0, p000, p010, p011, p001);
+    face(0, 1, 0, p010, p110, p111, p011);
+    face(0, -1, 0, p000, p001, p101, p100);
+    face(0, 0, 1, p001, p011, p111, p101);
+    face(0, 0, -1, p000, p100, p110, p010);
+    glGenVertexArrays(1, &cubeVao_); glGenBuffers(1, &cubeVbo_);
+    glBindVertexArray(cubeVao_); glBindBuffer(GL_ARRAY_BUFFER, cubeVbo_);
+    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(cv.size() * sizeof(CV)), cv.data(), GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(CV), (void*)0);
+    glEnableVertexAttribArray(1); glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(CV), (void*)(3 * sizeof(float)));
+
+    glGenVertexArrays(1, &lineVao_); glGenBuffers(1, &lineVbo_);
+    glBindVertexArray(lineVao_); glBindBuffer(GL_ARRAY_BUFFER, lineVbo_);
+    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(LineVert), (void*)0);
+    glEnableVertexAttribArray(1); glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(LineVert), (void*)(3 * sizeof(float)));
+
+    glGenVertexArrays(1, &uiVao_); glGenBuffers(1, &uiVbo_);
+    glBindVertexArray(uiVao_); glBindBuffer(GL_ARRAY_BUFFER, uiVbo_);
+    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(UiVert), (void*)0);
+    glEnableVertexAttribArray(1); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(UiVert), (void*)(2 * sizeof(float)));
+    glEnableVertexAttribArray(2); glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(UiVert), (void*)(4 * sizeof(float)));
+    glBindVertexArray(0);
+}
+
+void Renderer::uploadMesh(GpuMesh& mesh, const std::vector<Vertex>& verts) {
+    if (!mesh.vao) {
+        glGenVertexArrays(1, &mesh.vao); glGenBuffers(1, &mesh.vbo);
+        glBindVertexArray(mesh.vao); glBindBuffer(GL_ARRAY_BUFFER, mesh.vbo);
+        glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)0);
+        glEnableVertexAttribArray(1); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)(3 * sizeof(float)));
+        glEnableVertexAttribArray(2); glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)(5 * sizeof(float)));
+    } else {
+        glBindVertexArray(mesh.vao); glBindBuffer(GL_ARRAY_BUFFER, mesh.vbo);
+    }
+    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(verts.size() * sizeof(Vertex)), verts.empty() ? nullptr : verts.data(), GL_STATIC_DRAW);
+    mesh.count = int(verts.size());
+    mesh.built = true;
+}
+
+void Renderer::skyColors(const ViewState& v, Vec3& zenith, Vec3& horizon, Vec3& sunDir, float& day) const {
+    float ang = (v.timeOfDay - 0.25f) * 2.0f * PI;
+    sunDir = normalize(Vec3{std::cos(ang) * 0.92f, std::sin(ang), 0.36f});
+    day = v.dayFactor;
+    zenith = {0.16f, 0.42f, 0.78f}; horizon = {0.68f, 0.83f, 0.92f};
+}
+
+void Renderer::drawSky(const ViewState& v) {
+    Vec3 zen, hor, sunDir; float day;
+    skyColors(v, zen, hor, sunDir, day);
+    glUseProgram(skyProg_);
+    Vec3 f = v.cam.forward(), r = v.cam.right(), u = v.cam.up();
+    float tanHalf = std::tan(v.cam.fovDeg * DEG * 0.5f);
+    glUniform3f(su_.fwd, f.x, f.y, f.z); glUniform3f(su_.right, r.x, r.y, r.z); glUniform3f(su_.up, u.x, u.y, u.z);
+    glUniform1f(su_.tanHalf, tanHalf); glUniform1f(su_.aspect, v.cam.aspect);
+    glUniform3f(su_.sunDir, sunDir.x, sunDir.y, sunDir.z);
+    glUniform1f(su_.day, day); glUniform1f(su_.time, v.domeTime);
+    glUniform3f(su_.zenithDay, zen.x, zen.y, zen.z); glUniform3f(su_.horizonDay, hor.x, hor.y, hor.z);
+    glUniform3f(su_.zenithNight, 0.008f, 0.014f, 0.040f); glUniform3f(su_.horizonNight, 0.028f, 0.045f, 0.095f);
+    glUniform3f(su_.fog, v.fogColor.x, v.fogColor.y, v.fogColor.z);
+    glUniform1f(su_.underwater, v.underwater ? 1.0f : 0.0f);
+    glBindVertexArray(skyVao_);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+void Renderer::renderBackdrop(const ViewState& v) {
+    if (!fbW_ || !fbH_) return;
+    glViewport(0, 0, fbW_, fbH_);
+    glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE); glDisable(GL_CULL_FACE); glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST);
+    glClearColor(v.fogColor.x, v.fogColor.y, v.fogColor.z, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    drawSky(v);
+    glDepthMask(GL_TRUE);
+}
+
+void Renderer::drawChunks(const ViewState& v, const Mat4& viewProj, bool water) {
+    const World& world = *v.world;
+    glUseProgram(worldProg_);
+    glUniformMatrix4fv(wu_.viewProj, 1, GL_FALSE, viewProj.m);
+    Vec3 eye = v.cam.eye;
+    glUniform3f(wu_.camPos, eye.x, eye.y, eye.z);
+    glUniform1i(wu_.atlas, 0);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, atlasTex_);
+    Vec3 fog = v.underwater ? Vec3{0.05f, 0.24f, 0.36f} : v.fogColor;
+    float fogStart = v.underwater ? 0.0f : v.fogStart;
+    float fogEnd = v.underwater ? 22.0f : v.fogEnd;
+    glUniform3f(wu_.fogColor, fog.x, fog.y, fog.z);
+    glUniform1f(wu_.fogStart, fogStart); glUniform1f(wu_.fogEnd, fogEnd);
+    glUniform1f(wu_.day, v.dayFactor);
+    glUniform1f(wu_.time, v.domeTime);
+    glUniform1i(wu_.mode, water ? 1 : 0);
+    glUniform3f(wu_.dayAmbient, 0.97f, 0.94f, 0.87f);
+    glUniform3f(wu_.nightTint, 0.17f, 0.21f, 0.36f);
+
+    auto& map = water ? waterMeshes_ : solidMeshes_;
+    Vec3 fwd = v.cam.forward();
+    float cullR = v.fogEnd + 12.0f;
+    struct DrawItem { GpuMesh* mesh; float dist; };
+    std::vector<DrawItem> items;
+    for (auto& [key, ptr] : world.chunks()) {
+        Chunk& c = *ptr;
+        if (!c.meshBuilt) continue;
+        auto& mesh = map[key];
+        const auto& verts = water ? c.waterMesh : c.solidMesh;
+        if (!mesh.built || mesh.revision != c.meshRevision) {
+            uploadMesh(mesh, verts);
+            mesh.revision = c.meshRevision;
+        }
+        if (mesh.count == 0) continue;
+        Vec3 center{c.cx * float(CHUNK_W) + 8.0f, 48.0f, c.cz * float(CHUNK_W) + 8.0f};
+        Vec3 to = center - eye;
+        float dist = length(to);
+        if (dist - 28.0f > cullR) continue;
+        if (dot(to, fwd) < -30.0f) continue;
+        items.push_back({&mesh, dist});
+    }
+    if (water) std::sort(items.begin(), items.end(), [](const DrawItem& a, const DrawItem& b) { return a.dist > b.dist; });
+    for (auto& it : items) {
+        glBindVertexArray(it.mesh->vao);
+        glDrawArrays(GL_TRIANGLES, 0, it.mesh->count);
+    }
+}
+
+void Renderer::emitCube(const Mat4& mvp, const Mat4& model, Vec3 localMin, Vec3 size, uint32_t color, float light, const Vec3& camPos, float fogStart, float fogEnd, const Vec3& fogColor, float alpha) {
+    Mat4 m = model * translate(localMin) * scaleM(size);
+    glUseProgram(cubeProg_);
+    glUniformMatrix4fv(cu_.mvp, 1, GL_FALSE, mvp.m);
+    glUniformMatrix4fv(cu_.model, 1, GL_FALSE, m.m);
+    float nm[9] = {m.m[0], m.m[1], m.m[2], m.m[4], m.m[5], m.m[6], m.m[8], m.m[9], m.m[10]};
+    glUniformMatrix3fv(cu_.normalMat, 1, GL_FALSE, nm);
+    glUniform4f(cu_.color, colR(color) / 255.0f, colG(color) / 255.0f, colB(color) / 255.0f, alpha);
+    glUniform3f(cu_.camPos, camPos.x, camPos.y, camPos.z);
+    glUniform3f(cu_.fogColor, fogColor.x, fogColor.y, fogColor.z);
+    glUniform1f(cu_.fogStart, fogStart); glUniform1f(cu_.fogEnd, fogEnd);
+    glUniform1f(cu_.daylight, light);
+    glBindVertexArray(cubeVao_);
+    glDrawArrays(GL_TRIANGLES, 0, 36);
+}
+
+void Renderer::emitRotatedCube(const Mat4& mvp, const Mat4& parent, float ox, float oy, float oz, float sx, float sy, float sz, float rx, float ry, float rz, uint32_t color, const Vec3& camPos, float fogStart, float fogEnd, const Vec3& fogColor, float alpha) {
+    Mat4 m = parent * translate({ox, oy, oz});
+    if (ry != 0) m = m * rotateY(ry);
+    if (rx != 0) m = m * rotateX(rx);
+    if (rz != 0) m = m * rotateZ(rz);
+    m = m * translate({-sx * 0.5f, -sy * 0.5f, -sz * 0.5f}) * scaleM({sx, sy, sz});
+    glUseProgram(cubeProg_);
+    glUniformMatrix4fv(cu_.mvp, 1, GL_FALSE, mvp.m);
+    glUniformMatrix4fv(cu_.model, 1, GL_FALSE, m.m);
+    float nm[9] = {m.m[0], m.m[1], m.m[2], m.m[4], m.m[5], m.m[6], m.m[8], m.m[9], m.m[10]};
+    glUniformMatrix3fv(cu_.normalMat, 1, GL_FALSE, nm);
+    glUniform4f(cu_.color, colR(color) / 255.0f, colG(color) / 255.0f, colB(color) / 255.0f, alpha);
+    glUniform3f(cu_.camPos, camPos.x, camPos.y, camPos.z);
+    glUniform3f(cu_.fogColor, fogColor.x, fogColor.y, fogColor.z);
+    glUniform1f(cu_.fogStart, fogStart); glUniform1f(cu_.fogEnd, fogEnd);
+    glUniform1f(cu_.daylight, dLastCam_.x); // remplacé ci-dessous
+    // daylight stocké dans dLastCam_.x (0..1) et fog dans dLastFog*
+    glBindVertexArray(cubeVao_);
+    glDrawArrays(GL_TRIANGLES, 0, 36);
+}
+
+void Renderer::line(const Vec3& a, const Vec3& b, uint32_t color) {
+    LineVert va{a.x, a.y, a.z, colR(color) / 255.0f, colG(color) / 255.0f, colB(color) / 255.0f, colA(color) / 255.0f};
+    LineVert vb{b.x, b.y, b.z, va.r, va.g, va.b, va.a};
+    lines_.push_back(va); lines_.push_back(vb);
+}
+
+void Renderer::flushLines(const Mat4& mvp) {
+    if (lines_.empty()) return;
+    glUseProgram(lineProg_);
+    glUniformMatrix4fv(lu_.mvp, 1, GL_FALSE, mvp.m);
+    glBindVertexArray(lineVao_); glBindBuffer(GL_ARRAY_BUFFER, lineVbo_);
+    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(lines_.size() * sizeof(LineVert)), lines_.data(), GL_STREAM_DRAW);
+    glLineWidth(1.5f);
+    glDrawArrays(GL_LINES, 0, GLsizei(lines_.size()));
+    lines_.clear();
+}
+
+void Renderer::drawEntities(const ViewState& v, const Mat4& viewProj) {
+    Vec3 eye = v.cam.eye, fwd = v.cam.forward();
+    float fogStart = v.fogStart, fogEnd = v.fogEnd;
+    Vec3 fog = v.fogColor;
+    bool fade = v.underwater;
+    glEnable(GL_DEPTH_TEST); glDepthMask(GL_TRUE); glDepthFunc(GL_LEQUAL);
+    // Les cubes opaques d'abord, puis les translucides (ailes) triés grossièrement
+    auto beginEntity = [&](const EntityDraw& e, Mat4& parentOut) {
+        float hover = (e.type == 1 || e.type == 3) ? 0.0f : 0.0f;
+        (void)hover;
+        parentOut = translate({e.feet.x, e.feet.y, e.feet.z}) * rotateY(e.yaw) * scaleM({e.scale, e.scale, e.scale});
+    };
+    auto flash = [&](uint32_t c, float hurt) { return hurt > 0.01f ? mixColor(c, packF(1.0f, 0.25f, 0.2f, 0.8f), hurt * 0.75f) : c; };
+    for (const EntityDraw& e : v.entities) {
+        Vec3 to = e.feet - eye;
+        if (lengthSq(to) > (fogEnd + 8.0f) * (fogEnd + 8.0f)) continue;
+        if (dot(to, fwd) < -6.0f) continue;
+        Mat4 parent; beginEntity(e, parent);
+        float light = fade ? 0.75f : v.dayFactor;
+        dLastCam_.x = light;
+        auto cube = [&](float ox, float oy, float oz, float sx, float sy, float sz, uint32_t color, float rx = 0, float ry = 0, float rz = 0, float alphaMul = 1.0f) {
+            emitRotatedCube(viewProj, parent, ox, oy, oz, sx, sy, sz, rx, ry, rz, flash(color, e.hurt), eye, fogStart, fogEnd, fog, e.alpha * alphaMul);
+        };
+        switch (e.type) {
+        case 0: { // Trotteur
+            float sw = std::sin(e.phase) * 0.55f, sw2 = std::sin(e.phase + PI) * 0.55f;
+            uint32_t fur = packF(0.72f, 0.55f, 0.36f), furD = packF(0.50f, 0.36f, 0.25f), furL = packF(0.85f, 0.70f, 0.48f), horn = packF(0.96f, 0.74f, 0.30f);
+            float bob = std::sin(e.phase * 2.0f) * 0.025f;
+            cube(0, 0.80f + bob, 0.02f, 0.62f, 0.56f, 1.05f, fur);
+            cube(0, 0.86f + bob, -0.40f, 0.58f, 0.5f, 0.42f, packF(0.80f, 0.62f, 0.42f));
+            cube(0, 1.10f + bob, 0.42f, 0.22f, 0.24f, 0.26f, furD);
+            cube(0, 1.16f + bob * 2.0f, -0.70f, 0.42f, 0.40f, 0.46f, furL);
+            cube(0, 1.04f + bob * 2.0f, -0.98f, 0.26f, 0.22f, 0.22f, furD);
+            cube(-0.12f, 1.24f + bob * 2.0f, -0.93f, 0.07f, 0.07f, 0.05f, packF(0.06f, 0.05f, 0.05f));
+            cube(0.12f, 1.24f + bob * 2.0f, -0.93f, 0.07f, 0.07f, 0.05f, packF(0.06f, 0.05f, 0.05f));
+            cube(-0.25f, 1.38f + bob * 2.0f, -0.62f, 0.11f, 0.22f, 0.08f, fur, 0, 0, -0.5f);
+            cube(0.25f, 1.38f + bob * 2.0f, -0.62f, 0.11f, 0.22f, 0.08f, fur, 0, 0, 0.5f);
+            cube(-0.15f, 1.5f + bob * 2.0f, -0.62f, 0.07f, 0.34f, 0.07f, horn, 0, 0, -0.35f);
+            cube(0.15f, 1.5f + bob * 2.0f, -0.62f, 0.07f, 0.34f, 0.07f, horn, 0, 0, 0.35f);
+            cube(0, 1.6f + bob * 2.0f, -0.62f, 0.42f, 0.06f, 0.06f, horn);
+            cube(-0.2f, 0.27f, -0.38f, 0.15f, 0.54f, 0.15f, furD, sw, 0, 0);
+            cube(0.2f, 0.27f, -0.38f, 0.15f, 0.54f, 0.15f, furD, sw2, 0, 0);
+            cube(-0.2f, 0.27f, 0.4f, 0.15f, 0.54f, 0.15f, furD, sw2, 0, 0);
+            cube(0.2f, 0.27f, 0.4f, 0.15f, 0.54f, 0.15f, furD, sw, 0, 0);
+        } break;
+        case 1: { // Lumibiche
+            float flap = 0.25f + std::sin(e.phase * 4.0f) * 0.85f;
+            float bob = std::sin(e.phase * 1.7f) * 0.06f;
+            uint32_t body = packF(0.88f, 0.97f, 0.62f), glow = packF(0.68f, 1.0f, 0.62f), wing = packF(0.55f, 0.88f, 0.96f);
+            cube(0, 0.62f + bob, 0.02f, 0.2f, 0.2f, 0.46f, body);
+            cube(0, 0.6f + bob, 0.16f, 0.25f, 0.25f, 0.25f, glow);
+            cube(0, 0.7f + bob, -0.24f, 0.24f, 0.23f, 0.2f, packF(0.72f, 0.82f, 0.5f));
+            cube(-0.075f, 0.73f + bob, -0.35f, 0.07f, 0.07f, 0.05f, packF(0.05f, 0.08f, 0.12f));
+            cube(0.075f, 0.73f + bob, -0.35f, 0.07f, 0.07f, 0.05f, packF(0.05f, 0.08f, 0.12f));
+            cube(-0.06f, 0.86f + bob, -0.25f, 0.03f, 0.18f, 0.03f, packF(0.4f, 0.32f, 0.2f), 0, 0, 0.35f);
+            cube(0.06f, 0.86f + bob, -0.25f, 0.03f, 0.18f, 0.03f, packF(0.4f, 0.32f, 0.2f), 0, 0, -0.35f);
+            cube(-0.36f, 0.68f + bob, 0.02f, 0.58f, 0.035f, 0.4f, wing, 0, 0, flap, 0.86f);
+            cube(0.36f, 0.68f + bob, 0.02f, 0.58f, 0.035f, 0.4f, wing, 0, 0, -flap, 0.86f);
+            cube(-0.52f, 0.68f + bob, 0.02f, 0.3f, 0.03f, 0.26f, packF(0.95f, 0.82f, 0.45f), 0, 0, flap + 0.25f, 0.8f);
+            cube(0.52f, 0.68f + bob, 0.02f, 0.3f, 0.03f, 0.26f, packF(0.95f, 0.82f, 0.45f), 0, 0, -flap - 0.25f, 0.8f);
+        } break;
+        case 2: { // Rôdeur d'Ombre
+            float sw = std::sin(e.phase) * 0.65f, sw2 = std::sin(e.phase + PI) * 0.65f;
+            uint32_t dark = packF(0.17f, 0.13f, 0.26f), mid = packF(0.24f, 0.19f, 0.36f), ridge = packF(0.32f, 0.25f, 0.48f), eyeC = packF(0.4f, 0.97f, 1.0f);
+            float bob = std::sin(e.phase * 2.0f) * 0.04f;
+            cube(0, 1.08f + bob, 0.02f, 0.72f, 0.7f, 1.18f, dark);
+            cube(0, 1.34f + bob, -0.3f, 0.5f, 0.34f, 0.46f, mid);
+            cube(0, 1.96f + bob, 0.24f, 0.14f, 0.46f, 0.36f, ridge, 0.35f, 0, 0);
+            cube(0, 2.02f + bob, -0.16f, 0.16f, 0.52f, 0.38f, ridge, 0.3f, 0, 0);
+            cube(0, 1.36f + bob, -0.76f, 0.56f, 0.48f, 0.5f, mid);
+            cube(0, 1.26f + bob, -1.04f, 0.34f, 0.26f, 0.2f, dark);
+            cube(-0.15f, 1.48f + bob, -1.0f, 0.12f, 0.08f, 0.05f, eyeC);
+            cube(0.15f, 1.48f + bob, -1.0f, 0.12f, 0.08f, 0.05f, eyeC);
+            cube(-0.22f, 1.74f + bob, -0.68f, 0.09f, 0.36f, 0.09f, ridge, -0.25f, 0, -0.45f);
+            cube(0.22f, 1.74f + bob, -0.68f, 0.09f, 0.36f, 0.09f, ridge, -0.25f, 0, 0.45f);
+            cube(-0.48f, 0.98f, -0.44f, 0.17f, 0.66f, 0.17f, mid, sw, 0, -0.08f);
+            cube(0.48f, 0.98f, -0.44f, 0.17f, 0.66f, 0.17f, mid, sw2, 0, 0.08f);
+            cube(-0.24f, 0.32f, -0.38f, 0.19f, 0.66f, 0.19f, dark, sw2, 0, 0);
+            cube(0.24f, 0.32f, -0.38f, 0.19f, 0.66f, 0.19f, dark, sw, 0, 0);
+            cube(-0.24f, 0.32f, 0.42f, 0.19f, 0.66f, 0.19f, dark, sw, 0, 0);
+            cube(0.24f, 0.32f, 0.42f, 0.19f, 0.66f, 0.19f, dark, sw2, 0, 0);
+        } break;
+        case 3: { // Volanciel
+            float flap = std::sin(e.phase * 2.6f) * 0.6f;
+            uint32_t dark = packF(0.21f, 0.13f, 0.3f), mid = packF(0.32f, 0.2f, 0.45f), wingC = packF(0.28f, 0.17f, 0.4f), eyeC = packF(0.45f, 0.98f, 1.0f), sting = packF(0.76f, 0.42f, 0.95f);
+            float bob = std::sin(e.phase * 1.3f) * 0.07f;
+            cube(0, 0.66f + bob, 0.02f, 0.52f, 0.32f, 0.98f, dark);
+            cube(0, 0.64f + bob, -0.6f, 0.32f, 0.26f, 0.34f, mid);
+            cube(0, 0.58f + bob, -0.84f, 0.11f, 0.11f, 0.22f, packF(0.9f, 0.7f, 0.32f));
+            cube(-0.11f, 0.7f + bob, -0.74f, 0.09f, 0.07f, 0.05f, eyeC);
+            cube(0.11f, 0.7f + bob, -0.74f, 0.09f, 0.07f, 0.05f, eyeC);
+            cube(-0.74f, 0.72f + bob, 0.08f, 1.02f, 0.06f, 0.66f, wingC, 0, 0, flap);
+            cube(0.74f, 0.72f + bob, 0.08f, 1.02f, 0.06f, 0.66f, wingC, 0, 0, -flap);
+            cube(-1.1f, 0.72f + bob, 0.14f, 0.42f, 0.04f, 0.4f, mid, 0, 0, flap * 1.2f, 0.9f);
+            cube(1.1f, 0.72f + bob, 0.14f, 0.42f, 0.04f, 0.4f, mid, 0, 0, -flap * 1.2f, 0.9f);
+            cube(0, 0.6f + bob, 0.62f, 0.14f, 0.14f, 0.46f, mid, 0.2f, 0, 0);
+            cube(0, 0.56f + bob, 0.94f, 0.14f, 0.14f, 0.24f, sting);
+            cube(-0.22f, 0.42f + bob, -0.1f, 0.08f, 0.32f, 0.08f, mid, 0.3f, 0, 0);
+            cube(0.22f, 0.42f + bob, -0.1f, 0.08f, 0.32f, 0.08f, mid, 0.3f, 0, 0);
+            cube(-0.2f, 0.44f + bob, 0.3f, 0.08f, 0.3f, 0.08f, mid, -0.3f, 0, 0);
+            cube(0.2f, 0.44f + bob, 0.3f, 0.08f, 0.3f, 0.08f, mid, -0.3f, 0, 0);
+        } break;
+        case 4: { // Objet au sol : petit cube lumineux tournant
+            float spin = e.phase;
+            uint32_t col = e.color ? e.color : packF(0.95f, 0.8f, 0.3f);
+            Mat4 p2 = translate({e.feet.x, e.feet.y + 0.22f + std::sin(spin * 2.0f) * 0.05f, e.feet.z}) * rotateY(spin * 1.8f) * rotateX(0.35f) * rotateZ(0.2f) * scaleM({e.scale, e.scale, e.scale});
+            emitRotatedCube(viewProj, p2, 0, 0, 0, 0.24f, 0.24f, 0.24f, 0, 0, 0, col, eye, v.fogStart, v.fogEnd, v.fogColor, 1.0f);
+        } break;
+        default: break;
+        }
+    }
+}
+
+void Renderer::drawEchoStructures(const ViewState& v, const Mat4& viewProj) {
+    if (!v.world || !v.drawBeacons) return;
+    lines_.clear();
+    const World& w = *v.world;
+    auto bcenter = [](BlockPos p) { return Vec3{p.x + 0.5f, p.y + 1.12f, p.z + 0.5f}; };
+    // Câbles entre balises
+    for (auto& [a, b] : w.beaconLinks()) {
+        Vec3 pa = bcenter(a), pb = bcenter(b);
+        float dist = length(pb - pa);
+        float sag = std::min(1.4f, dist * 0.045f);
+        const int N = 14;
+        Vec3 prev;
+        for (int i = 0; i <= N; ++i) {
+            float t = float(i) / N;
+            Vec3 p = lerp(pa, pb, t);
+            p.y -= sag * 4.0f * t * (1.0f - t);
+            float pulse = 0.65f + 0.35f * std::sin(t * dist * 0.7f - v.domeTime * 3.0f);
+            uint32_t c = packF(0.42f * pulse + 0.2f, 0.92f * pulse, 1.0f, 0.95f);
+            if (i > 0) {
+                line(prev, p, c);
+                line(prev + Vec3{0, 0.035f, 0}, p + Vec3{0, 0.035f, 0}, packF(0.9f, 0.72f, 0.3f, 0.5f * pulse));
+            }
+            prev = p;
+        }
+        // petits anneaux aux extrémités
+        for (int k = 0; k < 3; ++k) {
+            float yy = 0.3f + k * 0.45f + 0.12f * std::sin(v.domeTime * 2.2f + k);
+            uint32_t c = packF(0.5f, 0.95f, 1.0f, 0.55f);
+            line(pa + Vec3{-0.25f, yy, 0}, pa + Vec3{0.25f, yy, 0}, c);
+            line(pa + Vec3{0, yy, -0.25f}, pa + Vec3{0, yy, 0.25f}, c);
+        }
+    }
+    // Dômes et faisceaux des balises actives
+    for (auto& [key, b] : w.beacons()) {
+        if (b.links.empty()) continue;
+        Vec3 c{b.pos.x + 0.5f, b.pos.y + 0.5f, b.pos.z + 0.5f};
+        const float R = 8.0f;
+        // faisceau vertical
+        line(Vec3{c.x, c.y + 0.6f, c.z}, Vec3{c.x, c.y + 14.0f, c.z}, packF(0.5f, 0.95f, 1.0f, 0.35f));
+        line(Vec3{c.x + 0.08f, c.y + 0.6f, c.z}, Vec3{c.x + 0.08f, c.y + 14.0f, c.z}, packF(1.0f, 0.85f, 0.45f, 0.22f));
+        // anneau horizontal à hauteur de la balise
+        const int SEG = 72;
+        for (int ring = 0; ring < 2; ++ring) {
+            float ry = (ring == 0) ? 0.35f : -0.15f;
+            uint32_t col = ring == 0 ? packF(0.45f, 0.93f, 1.0f, 0.42f) : packF(1.0f, 0.82f, 0.42f, 0.24f);
+            Vec3 prev;
+            for (int i = 0; i <= SEG; ++i) {
+                float a = float(i) / SEG * 2.0f * PI + v.domeTime * (ring == 0 ? 0.25f : -0.18f);
+                float rr = (ring == 0) ? R : R * 0.985f;
+                Vec3 p{c.x + std::cos(a) * rr, c.y + ry, c.z + std::sin(a) * rr};
+                if (i > 0) line(prev, p, col);
+                prev = p;
+            }
+        }
+        // méridiens clignotants du dôme
+        for (int m = 0; m < 4; ++m) {
+            float baseA = m * PI / 4.0f + v.domeTime * 0.12f;
+            Vec3 prev;
+            for (int i = 0; i <= 20; ++i) {
+                float ph = float(i) / 20.0f * PI * 0.5f;
+                float r = std::cos(ph) * R, y = std::sin(ph) * R * 0.85f;
+                Vec3 p{c.x + std::cos(baseA) * r, c.y + y, c.z + std::sin(baseA) * r};
+                if (i > 0 && (i % 2 == 0)) line(prev, p, packF(0.4f, 0.9f, 1.0f, 0.16f));
+                prev = p;
+            }
+        }
+    }
+    // Onde d'écho au tissage
+    if (v.echoPulse > 0.001f) {
+        float t = 1.0f - v.echoPulse;
+        float rad = 0.5f + t * 7.5f;
+        float a = v.echoPulse * 0.9f;
+        uint32_t col = packF(0.55f, 0.98f, 1.0f, a);
+        for (int ring = 0; ring < 2; ++ring) {
+            float rr = rad * (1.0f - ring * 0.18f);
+            Vec3 prev;
+            float yy = v.echoPulsePos.y + 0.4f + ring * 0.2f;
+            for (int i = 0; i <= 48; ++i) {
+                float ang = float(i) / 48.0f * 2.0f * PI;
+                Vec3 p{v.echoPulsePos.x + std::cos(ang) * rr, yy, v.echoPulsePos.z + std::sin(ang) * rr};
+                if (i > 0) line(prev, p, col);
+                prev = p;
+            }
+        }
+    }
+    if (lines_.empty()) return;
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE); glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL);
+    flushLines(viewProj);
+    glDepthMask(GL_TRUE);
+}
+
+void Renderer::drawSelection(const ViewState& v, const Mat4& viewProj) {
+    if (!v.hasSelection) return;
+    lines_.clear();
+    float e = 0.004f;
+    float x0 = v.selection.x - e, y0 = v.selection.y - e, z0 = v.selection.z - e;
+    float x1 = v.selection.x + 1 + e, y1 = v.selection.y + 1 + e, z1 = v.selection.z + 1 + e;
+    uint32_t c = v.breakProgress > 0 ? mixColor(packF(1.0f, 1.0f, 1.0f, 0.95f), packF(1.0f, 0.72f, 0.25f, 0.98f), clampf(v.breakProgress, 0, 1))
+                                     : packF(1.0f, 1.0f, 1.0f, 0.9f);
+    Vec3 p[8] = {{x0, y0, z0}, {x1, y0, z0}, {x1, y0, z1}, {x0, y0, z1}, {x0, y1, z0}, {x1, y1, z0}, {x1, y1, z1}, {x0, y1, z1}};
+    const int edges[12][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6}, {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+    for (auto& ed : edges) line(p[ed[0]], p[ed[1]], c);
+    // progression de casse : encadrement rétrécissant
+    if (v.breakProgress > 0) {
+        float k = 1.0f - clampf(v.breakProgress, 0, 1) * 0.35f;
+        float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f, cz = (z0 + z1) * 0.5f;
+        uint32_t c2 = packF(1.0f, 0.85f, 0.4f, 0.7f);
+        Vec3 q[8];
+        for (int i = 0; i < 8; ++i) q[i] = {cx + (p[i].x - cx) * k, cy + (p[i].y - cy) * k, cz + (p[i].z - cz) * k};
+        for (auto& ed : edges) line(q[ed[0]], q[ed[1]], c2);
+    }
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_FALSE);
+    // léger décalage pour éviter le z-fighting
+    glEnable(GL_POLYGON_OFFSET_FILL); glPolygonOffset(-1.0f, -1.0f);
+    flushLines(viewProj);
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    glDepthMask(GL_TRUE);
+}
+
+void Renderer::drawHand(const ViewState& v, const Mat4& viewProj) {
+    if (!v.showHand) return;
+    Vec3 eye = v.cam.eye, f = v.cam.forward(), r = v.cam.right(), u = v.cam.up();
+    float swing = std::sin(v.handSwing * PI) * 0.28f;
+    Vec3 base = eye + f * 0.62f + r * 0.36f - u * 0.33f - u * (swing * 0.2f) + r * (swing * 0.1f);
+    Mat4 parent = translate(base) * rotateY(v.cam.yaw + 0.25f) * rotateX(v.cam.pitch - 0.25f + swing * 1.4f) * rotateZ(0.15f) * scaleM({1, 1, 1});
+    float light = v.dayFactor;
+    dLastCam_.x = light;
+    uint16_t it = v.heldItem;
+    uint32_t col = packF(0.86f, 0.66f, 0.5f); // main / manche
+    Vec3 fog = v.fogColor;
+    if (it != 0 && itemIsPlaceable(it) && blockDef(itemDef(it).placeBlock).opaque) {
+        // Couleur moyenne dérivée de la tuile supérieure (palette simplifiée)
+        col = packF(0.62f, 0.62f, 0.66f);
+        switch (itemDef(it).placeBlock) {
+            case BLOCK_GRASS: col = packF(0.28f, 0.62f, 0.4f); break;
+            case BLOCK_DIRT: col = packF(0.42f, 0.3f, 0.22f); break;
+            case BLOCK_SAND: col = packF(0.8f, 0.64f, 0.44f); break;
+            case BLOCK_LOG: col = packF(0.48f, 0.32f, 0.2f); break;
+            case BLOCK_LEAVES: col = packF(0.86f, 0.56f, 0.2f); break;
+            case BLOCK_PLANKS: col = packF(0.74f, 0.55f, 0.34f); break;
+            case BLOCK_CRAFT_TABLE: col = packF(0.56f, 0.4f, 0.25f); break;
+            case BLOCK_SNOW: col = packF(0.9f, 0.94f, 0.97f); break;
+            case BLOCK_STONE_BRICK: col = packF(0.52f, 0.55f, 0.6f); break;
+            case BLOCK_BASALT: col = packF(0.3f, 0.27f, 0.3f); break;
+            case BLOCK_EMBER: col = packF(0.85f, 0.36f, 0.18f); break;
+            case BLOCK_COAL_ORE: col = packF(0.3f, 0.31f, 0.36f); break;
+            case BLOCK_IRON_ORE: col = packF(0.66f, 0.55f, 0.46f); break;
+            case BLOCK_AETHER_ORE: col = packF(0.3f, 0.66f, 0.74f); break;
+            case BLOCK_AETHER_BLOCK: col = packF(0.3f, 0.74f, 0.82f); break;
+            case BLOCK_LAMP: col = packF(0.98f, 0.84f, 0.52f); break;
+            case BLOCK_BEACON: col = packF(0.3f, 0.62f, 0.72f); break;
+            case BLOCK_SANDSTONE: col = packF(0.76f, 0.58f, 0.4f); break;
+            case BLOCK_GRAVEL: col = packF(0.46f, 0.44f, 0.44f); break;
+            case BLOCK_DEEPSTONE: col = packF(0.26f, 0.28f, 0.38f); break;
+            case BLOCK_CACTUS: col = packF(0.24f, 0.54f, 0.34f); break;
+            default: break;
+        }
+        emitRotatedCube(viewProj, parent, 0, 0.1f, 0, 0.26f, 0.26f, 0.26f, 0.15f, 0.3f, 0.1f, col, eye, 10.0f, 70.0f, fog, 1.0f);
+    } else {
+        // Avant-bras et main stylisés
+        emitRotatedCube(viewProj, parent, 0, 0.0f, 0.12f, 0.16f, 0.16f, 0.46f, 0.35f, 0.1f, 0.1f, packF(0.32f, 0.5f, 0.52f), eye, 10.0f, 70.0f, fog, 1.0f);
+        emitRotatedCube(viewProj, parent, 0, 0.1f, -0.16f, 0.17f, 0.17f, 0.2f, 0.2f, 0.1f, 0.1f, col, eye, 10.0f, 70.0f, fog, 1.0f);
+    }
+}
+
+void Renderer::renderWorld(const ViewState& view) {
+    if (!fbW_ || !fbH_ || !view.world) return;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    ViewState v = view;
+    v.cam.aspect = float(fbW_) / float(std::max(1, fbH_));
+    Mat4 proj = perspective(v.cam.fovDeg * DEG, v.cam.aspect, 0.08f, std::max(140.0f, v.fogEnd + 30.0f));
+    Mat4 viewM = lookAt(v.cam.eye, v.cam.eye + v.cam.forward(), Vec3{0, 1, 0});
+    Mat4 viewProj = proj * viewM;
+
+    // Nettoyage des maillages GPU des chunks déchargés
+    auto prune = [&](std::unordered_map<uint64_t, GpuMesh>& map) {
+        for (auto it = map.begin(); it != map.end();) {
+            if (!v.world->chunks().count(it->first)) it = map.erase(it); else ++it;
+        }
+    };
+    prune(solidMeshes_); prune(waterMeshes_);
+
+    glViewport(0, 0, fbW_, fbH_);
+    glDisable(GL_SCISSOR_TEST);
+    glDepthMask(GL_TRUE);
+    glClearColor(v.fogColor.x, v.fogColor.y, v.fogColor.z, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    // Ciel
+    glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_BLEND);
+    drawSky(v);
+    // Opaque
+    glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthMask(GL_TRUE);
+    glEnable(GL_CULL_FACE); glCullFace(GL_BACK); glFrontFace(GL_CCW);
+    glDisable(GL_BLEND);
+    drawChunks(v, viewProj, false);
+    // Entités
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    drawEntities(v, viewProj);
+    glEnable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    // Eau (triée loin → proche, sans écriture profondeur)
+    glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_CULL_FACE);
+    drawChunks(v, viewProj, true);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+    // Structures d'Écho (filaire translucide)
+    drawEchoStructures(v, viewProj);
+    // Sélection
+    drawSelection(v, viewProj);
+    // Main / objet tenu
+    glDisable(GL_CULL_FACE); glEnable(GL_DEPTH_TEST); glDepthMask(GL_TRUE); glDisable(GL_BLEND);
+    drawHand(v, viewProj);
+    // Éclairs de dégâts / soin plein écran
+    if (v.hurtFlash > 0.01f || v.healFlash > 0.01f) {
+        glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE);
+        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        // Réutilise le batch UI en coordonnées pixels
+        uiBegin(fbW_, fbH_);
+        if (v.hurtFlash > 0.01f) uiRect(0, 0, float(fbW_), float(fbH_), rgba(220, 40, 40, uint8_t(clampf(v.hurtFlash, 0, 1) * 95)));
+        if (v.healFlash > 0.01f) uiRect(0, 0, float(fbW_), float(fbH_), rgba(80, 220, 200, uint8_t(clampf(v.healFlash, 0, 1) * 70)));
+        uiFlush();
+    }
+    glDisable(GL_CULL_FACE); glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST);
+}
+
+// ---------------------------------------------------------------------------
+// UI 2D
+// ---------------------------------------------------------------------------
+void Renderer::uiBegin(int fbW, int fbH) {
+    fbW_ = fbW; fbH_ = fbH;
+    uiVerts_.clear(); uiDrawCalls_ = 0;
+    currentTex_ = UiTex::White;
+    uiBatchOpen_ = true;
+    uiFlushBatch(); // libère un éventuel batch précédent
+    glViewport(0, 0, fbW_, fbH_);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDepthMask(GL_FALSE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDisable(GL_SCISSOR_TEST);
+}
+
+void Renderer::uiFlushBatch() {
+    if (uiVerts_.empty()) return;
+    glUseProgram(uiProg_);
+    glUniform2f(uu_.screen, float(fbW_), float(fbH_));
+    glUniform1i(uu_.tex, 0);
+    glActiveTexture(GL_TEXTURE0);
+    GLuint tex = whiteTex_;
+    if (currentTex_ == UiTex::Terrain) tex = atlasTex_;
+    else if (currentTex_ == UiTex::Items) tex = itemTex_;
+    else if (currentTex_ == UiTex::Font) tex = fontTex_;
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glBindVertexArray(uiVao_); glBindBuffer(GL_ARRAY_BUFFER, uiVbo_);
+    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(uiVerts_.size() * sizeof(UiVert)), uiVerts_.data(), GL_STREAM_DRAW);
+    glDrawArrays(GL_TRIANGLES, 0, GLsizei(uiVerts_.size()));
+    uiVerts_.clear();
+    ++uiDrawCalls_;
+}
+
+void Renderer::uiFlush() {
+    if (!uiBatchOpen_) return;
+    uiFlushBatch();
+    uiBatchOpen_ = false;
+}
+
+void Renderer::uiVertex(UiTex tex, float x, float y, float u, float v, uint32_t color) {
+    if (!uiBatchOpen_) return;
+    if (tex != currentTex_) { uiFlushBatch(); currentTex_ = tex; }
+    UiVert vert;
+    vert.x = x; vert.y = y; vert.u = u; vert.v = v;
+    vert.r = colR(color) / 255.0f; vert.g = colG(color) / 255.0f; vert.b = colB(color) / 255.0f; vert.a = colA(color) / 255.0f;
+    uiVerts_.push_back(vert);
+}
+
+void Renderer::uiRect(float x, float y, float w, float h, uint32_t color) {
+    if (w <= 0 || h <= 0) return;
+    uiVertex(UiTex::White, x, y, 0.5f, 0.5f, color);
+    uiVertex(UiTex::White, x + w, y, 0.5f, 0.5f, color);
+    uiVertex(UiTex::White, x + w, y + h, 0.5f, 0.5f, color);
+    uiVertex(UiTex::White, x, y, 0.5f, 0.5f, color);
+    uiVertex(UiTex::White, x + w, y + h, 0.5f, 0.5f, color);
+    uiVertex(UiTex::White, x, y + h, 0.5f, 0.5f, color);
+}
+
+void Renderer::uiRectGrad(float x, float y, float w, float h, uint32_t top, uint32_t bottom) {
+    if (w <= 0 || h <= 0) return;
+    uiVertex(UiTex::White, x, y, 0.5f, 0.5f, top); uiVertex(UiTex::White, x + w, y, 0.5f, 0.5f, top); uiVertex(UiTex::White, x + w, y + h, 0.5f, 0.5f, bottom);
+    uiVertex(UiTex::White, x, y, 0.5f, 0.5f, top); uiVertex(UiTex::White, x + w, y + h, 0.5f, 0.5f, bottom); uiVertex(UiTex::White, x, y + h, 0.5f, 0.5f, bottom);
+}
+
+void Renderer::uiDisc(float cx, float cy, float r, uint32_t color) {
+    if (r <= 0.0f) return;
+    const int N = 32;
+    for (int i = 0; i < N; ++i) {
+        float a0 = float(i) / N * 2.0f * PI, a1 = float(i + 1) / N * 2.0f * PI;
+        uiVertex(UiTex::White, cx, cy, 0.5f, 0.5f, color);
+        uiVertex(UiTex::White, cx + std::cos(a0) * r, cy + std::sin(a0) * r, 0.5f, 0.5f, color);
+        uiVertex(UiTex::White, cx + std::cos(a1) * r, cy + std::sin(a1) * r, 0.5f, 0.5f, color);
+    }
+}
+
+void Renderer::uiRing(float cx, float cy, float rOuter, float rInner, uint32_t color) {
+    if (rOuter <= rInner) return;
+    const int N = 36;
+    for (int i = 0; i < N; ++i) {
+        float a0 = float(i) / N * 2.0f * PI, a1 = float(i + 1) / N * 2.0f * PI;
+        float c0 = std::cos(a0), s0 = std::sin(a0), c1 = std::cos(a1), s1 = std::sin(a1);
+        uiVertex(UiTex::White, cx + c0 * rInner, cy + s0 * rInner, 0.5f, 0.5f, color);
+        uiVertex(UiTex::White, cx + c0 * rOuter, cy + s0 * rOuter, 0.5f, 0.5f, color);
+        uiVertex(UiTex::White, cx + c1 * rOuter, cy + s1 * rOuter, 0.5f, 0.5f, color);
+        uiVertex(UiTex::White, cx + c0 * rInner, cy + s0 * rInner, 0.5f, 0.5f, color);
+        uiVertex(UiTex::White, cx + c1 * rOuter, cy + s1 * rOuter, 0.5f, 0.5f, color);
+        uiVertex(UiTex::White, cx + c1 * rInner, cy + s1 * rInner, 0.5f, 0.5f, color);
+    }
+}
+
+void Renderer::uiFrame(float x, float y, float w, float h, uint32_t fill, uint32_t border, float borderPx) {
+    if (borderPx <= 0) borderPx = std::max(2.0f, std::round(fbH_ / 300.0f));
+    // ombre douce
+    uiRect(x + borderPx, y + borderPx * 1.6f, w, h, rgba(0, 0, 0, 70));
+    uiRect(x, y, w, h, border);
+    uiRect(x + borderPx, y + borderPx, w - borderPx * 2, h - borderPx * 2, fill);
+}
+
+void Renderer::uiIconUV(int icon, float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint32_t tint) {
+    uiVertex(UiTex::Items, x, y, u0, v0, tint); uiVertex(UiTex::Items, x + w, y, u1, v0, tint); uiVertex(UiTex::Items, x + w, y + h, u1, v1, tint);
+    uiVertex(UiTex::Items, x, y, u0, v0, tint); uiVertex(UiTex::Items, x + w, y + h, u1, v1, tint); uiVertex(UiTex::Items, x, y + h, u0, v1, tint);
+}
+
+void Renderer::uiIcon(int icon, float x, float y, float size, uint32_t tint) {
+    int col = icon & 7, row = (icon >> 3) & 7;
+    float e = 0.02f / 256.0f;
+    float u0 = (col * 32) / 256.0f + e, u1 = ((col + 1) * 32) / 256.0f - e;
+    float v0 = (row * 32) / 256.0f + e, v1 = ((row + 1) * 32) / 256.0f - e;
+    // taille légèrement supérieure à la zone utile pour compenser les marges du sprite
+    uiIconUV(icon, x, y, size, size, u0, v0, u1, v1, tint);
+}
+
+float Renderer::uiTextWidth(const std::string& utf8, float px) const {
+    auto cps = decodeUtf8(utf8);
+    float w = 0;
+    for (uint32_t cp : cps) w += (cp == ' ' ? FONT_SPACE : FONT_ADVANCE) * px;
+    return w;
+}
+
+void Renderer::uiText(const std::string& utf8, float x, float y, float px, uint32_t color, int align, float maxWidth) {
+    auto cps = decodeUtf8(utf8);
+    float width = uiTextWidth(utf8, px);
+    if (maxWidth > 0 && width > maxWidth && width > 0) px *= maxWidth / width;
+    if (align == 1) x -= uiTextWidth(utf8, px) * 0.5f;
+    else if (align == 2) x -= uiTextWidth(utf8, px);
+    x = std::round(x); y = std::round(y);
+    const float aw = float(FONT_COLS * FONT_CELL_W), ah = float(FONT_ROWS * FONT_CELL_H);
+    for (uint32_t cp : cps) {
+        if (cp == ' ') { x += FONT_SPACE * px; continue; }
+        int cell = fontGlyphIndex(cp);
+        int col = cell % FONT_COLS, row = cell / FONT_COLS;
+        float u0 = (col * FONT_CELL_W) / aw, u1 = ((col + 1) * FONT_CELL_W) / aw;
+        float v0 = (row * FONT_CELL_H) / ah, v1 = ((row + 1) * FONT_CELL_H) / ah;
+        float x1 = x + FONT_CELL_W * px, y1 = y + FONT_CELL_H * px;
+        uiVertex(UiTex::Font, x, y, u0, v0, color); uiVertex(UiTex::Font, x1, y, u1, v0, color); uiVertex(UiTex::Font, x1, y1, u1, v1, color);
+        uiVertex(UiTex::Font, x, y, u0, v0, color); uiVertex(UiTex::Font, x1, y1, u1, v1, color); uiVertex(UiTex::Font, x, y1, u0, v1, color);
+        x += FONT_ADVANCE * px;
+    }
+}
+
+void Renderer::setScissor(float x, float y, float w, float h) {
+    uiFlushBatch();
+    // basé sur le framebuffer : (x, y) depuis le haut
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(GLint(x), GLint(fbH_ - (y + h)), GLsizei(std::max(0.0f, w)), GLsizei(std::max(0.0f, h)));
+}
+
+void Renderer::clearScissor() {
+    uiFlushBatch();
+    glDisable(GL_SCISSOR_TEST);
+}
+
+} // namespace aetheria
