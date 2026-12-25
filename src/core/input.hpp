@@ -8,6 +8,20 @@
 
 namespace aetheria {
 
+// Classification des sources d'événements de mouvement Android (valeurs NDK stables).
+// AINPUT_SOURCE_TOUCHSCREEN = 0x1002 et AINPUT_SOURCE_MOUSE = 0x2002 partagent le bit 0x2 :
+// un simple test `source & AINPUT_SOURCE_MOUSE` classait donc tout toucher comme souris.
+// Il faut comparer le masque complet. Fonctions constexpr pour être testées sur l'hôte.
+constexpr int32_t SRC_TOUCHSCREEN = 0x1002;
+constexpr int32_t SRC_MOUSE = 0x2002;
+constexpr int32_t SRC_STYLUS = 0x4002;
+constexpr int32_t SRC_GAMEPAD = 0x401;
+constexpr int32_t SRC_JOYSTICK = 0x01000010;
+constexpr bool motionSourceIsMouse(int32_t source) { return (source & SRC_MOUSE) == SRC_MOUSE; }
+constexpr bool motionSourceIsGamepad(int32_t source) {
+    return (source & SRC_GAMEPAD) == SRC_GAMEPAD || (source & SRC_JOYSTICK) == SRC_JOYSTICK;
+}
+
 // Codes de touches = valeurs Android AKEYCODE utilisées par le jeu.
 enum KeyCode : int {
     KEY_BACK = 4, KEY_1 = 8, KEY_2 = 9, KEY_3 = 10, KEY_4 = 11, KEY_5 = 12, KEY_6 = 13, KEY_7 = 14, KEY_8 = 15, KEY_9 = 16,

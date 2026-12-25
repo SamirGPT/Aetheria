@@ -55,11 +55,16 @@ void main() {
     float shade = vLight.x;
     vec3 skyCol = mix(uNightTint, uDayAmbient, uDay) * (sky * sky * 0.72 + sky * 0.28);
     vec3 blkCol = vec3(1.0, 0.76, 0.44) * (blk * 1.5) * (blk * 0.45 + 0.55);
-    vec3 light = max(skyCol, blkCol) + vec3(0.035, 0.04, 0.06);
+    vec3 light = max(skyCol, blkCol) + vec3(0.045, 0.05, 0.075);
     vec3 col = tex.rgb * light * shade;
     if (uMode == 1) {
         float w = sin(vWorld.x * 1.2 + uTime * 1.6) * sin(vWorld.z * 1.05 - uTime * 1.25);
-        col += vec3(0.045, 0.08, 0.09) * w;
+        float w2 = sin(vWorld.x * 0.37 - uTime * 0.55 + vWorld.z * 0.43);
+        col += vec3(0.045, 0.085, 0.095) * w + vec3(0.015, 0.03, 0.04) * w2;
+        // Reflets lunaires et brillance bioluminescente de la Sève la nuit.
+        float sparkle = pow(max(0.0, w * 0.65 + w2 * 0.35), 7.0);
+        vec3 glint = mix(vec3(0.85, 0.95, 1.0), vec3(0.22, 0.82, 0.92), clamp(1.0 - uDay * 1.35, 0.0, 1.0));
+        col += glint * sparkle * mix(0.22, 0.42, 1.0 - uDay);
     }
     float dist = distance(vWorld, uCamPos);
     float fog = clamp((dist - uFogStart) / max(1.0, uFogEnd - uFogStart), 0.0, 1.0);
@@ -94,43 +99,152 @@ void main() {
     vec3 zen = mix(uZenithNight, uZenithDay, uDay);
     vec3 hor = mix(uHorizonNight, uHorizonDay, uDay);
     float sunHeight = uSunDir.y;
-    float sunset = (1.0 - smoothstep(0.0, 0.38, abs(sunHeight))) * smoothstep(-0.30, 0.05, sunHeight);
+    float night = 1.0 - smoothstep(0.0, 0.35, uDay);
+    float sunset = (1.0 - smoothstep(0.0, 0.40, abs(sunHeight))) * smoothstep(-0.32, 0.06, sunHeight);
     vec2 dh = normalize(dir.xz + vec2(1e-5));
     vec2 sh = normalize(uSunDir.xz + vec2(1e-5));
     float towardSun = pow(max(dot(dh, sh), 0.0), 3.0);
-    hor = mix(hor, vec3(0.98, 0.52, 0.28), sunset * (0.25 + 0.60 * towardSun));
-    float t = pow(clamp(h, 0.0, 1.0), 0.55);
+    float awaySun = 1.0 - max(dot(dh, sh), 0.0);
+    // Crépuscule : oranger côté soleil, mauve côté opposé.
+    hor = mix(hor, vec3(1.02, 0.52, 0.24), sunset * (0.20 + 0.70 * towardSun));
+    hor = mix(hor, vec3(0.42, 0.28, 0.52), sunset * 0.28 * awaySun);
+    zen = mix(zen, vec3(0.20, 0.17, 0.42), sunset * 0.30);
+    float t = pow(clamp(h, 0.0, 1.0), 0.52);
     vec3 col = mix(hor, zen, t);
+    // Voile laiteux près de l'horizon et brume nocturne bleutée.
+    col += vec3(0.16, 0.22, 0.36) * night * exp(-max(h, 0.0) * 7.0) * 0.55;
+    col += vec3(0.95, 0.42, 0.20) * sunset * exp(-max(h, 0.0) * 5.0) * (0.12 + 0.25 * towardSun);
     if (h < 0.0) col = mix(hor, uFogColor * 0.55, clamp(-h * 4.0, 0.0, 1.0));
-    // étoiles
-    float night = 1.0 - smoothstep(0.0, 0.35, uDay);
-    if (night > 0.01 && h > -0.05) {
-        vec3 sp = dir * 135.0;
+
+    // Voie lactée : bande diagonale poussiéreuse, très discrète.
+    if (night > 0.01 && h > 0.0) {
+        float mwAxis = dot(dir, normalize(vec3(0.52, 0.34, 0.78)));
+        float mwBand = exp(-mwAxis * mwAxis * 16.0);
+        float mwNoise = 0.55 + 0.45 * sin(dir.x * 10.0 + sin(dir.z * 8.0) * 1.8 + dir.y * 7.0);
+        float mwDust = smoothstep(0.35, 0.9, mwNoise);
+        col += mix(vec3(0.24, 0.32, 0.58), vec3(0.55, 0.45, 0.66), 0.35) * mwBand * mwDust * night * smoothstep(0.02, 0.28, h) * 0.30;
+    }
+
+    // Étoiles : deux couches, scintillement et légères nuances de couleur.
+    if (night > 0.01 && h > -0.04) {
+        float horizonFade = smoothstep(-0.04, 0.18, h);
+        vec3 sp = dir * 150.0;
         vec3 cell = floor(sp);
         vec3 f = fract(sp) - 0.5;
         float hs = hash13(cell);
-        float star = smoothstep(0.9975, 1.0, hs) * smoothstep(0.40, 0.02, length(f));
-        float tw = 0.65 + 0.35 * sin(uTime * 2.3 + hs * 90.0);
-        col += vec3(0.82, 0.9, 1.0) * star * tw * night * smoothstep(-0.05, 0.15, h) * 1.6;
+        float bright = smoothstep(0.972, 1.0, hs);
+        float star = smoothstep(0.44, 0.04, length(f)) * bright;
+        float tw = 0.68 + 0.32 * sin(uTime * 2.1 + hs * 90.0);
+        vec3 starCol = mix(vec3(0.78, 0.88, 1.0), vec3(1.0, 0.88, 0.70), fract(hs * 41.7));
+        col += starCol * star * tw * night * horizonFade * 1.55;
+        vec3 sp2 = dir * 310.0;
+        vec3 cell2 = floor(sp2);
+        vec3 f2 = fract(sp2) - 0.5;
+        float hs2 = hash13(cell2 + 17.0);
+        float star2 = smoothstep(0.43, 0.05, length(f2)) * smoothstep(0.994, 1.0, hs2);
+        float tw2 = 0.6 + 0.4 * sin(uTime * 3.3 + hs2 * 140.0);
+        col += vec3(0.86, 0.93, 1.0) * star2 * tw2 * night * horizonFade * 1.1;
     }
-    // soleil
+
+    // Aurores boréales : rideaux verts, turquoise et violets animés.
+    if (night > 0.02 && h > 0.02) {
+        vec2 az = normalize(dir.xz + vec2(1e-5));
+        float curtain = 0.0;
+        for (int i = 0; i < 3; ++i) {
+            float fi = float(i);
+            float band = sin(az.x * 2.5 + az.y * 1.5 + fi * 2.1 + uTime * (0.028 + fi * 0.009));
+            band += 0.55 * sin(az.y * 4.1 - fi * 2.3 - uTime * (0.045 + fi * 0.006));
+            band = smoothstep(0.42, 1.15, band);
+            float hf = smoothstep(0.03, 0.20, h) * (1.0 - smoothstep(0.42, 0.80, h));
+            float rays = 0.55 + 0.45 * sin(az.x * 62.0 + az.y * 47.0 + uTime * 0.7 + fi * 3.1);
+            curtain += band * hf * rays * (0.62 - fi * 0.14);
+        }
+        vec3 auroraCol = mix(vec3(0.16, 0.95, 0.62), vec3(0.32, 0.58, 1.0), smoothstep(0.12, 0.50, h));
+        auroraCol = mix(auroraCol, vec3(0.72, 0.37, 0.96), smoothstep(0.42, 0.80, h) * 0.65);
+        col += auroraCol * curtain * night * 0.95;
+    }
+
+    // Étoile filante furtive (une toutes les ~7 s, jamais deux au même endroit).
+    if (night > 0.08) {
+        float period = 7.0;
+        float bucket = floor(uTime / period);
+        float ph = fract(uTime / period);
+        if (ph < 0.09) {
+            float k = hash13(vec3(bucket, 3.17, 7.71));
+            float az = k * 6.2831853;
+            float el = 0.52 + 0.34 * fract(k * 17.3);
+            vec3 p0 = vec3(cos(az) * cos(el), sin(el), sin(az) * cos(el));
+            vec3 tanv = normalize(cross(p0, vec3(0.0, 1.0, 0.0)));
+            vec3 bitv = cross(p0, tanv);
+            vec2 q = vec2(dot(dir - p0, tanv), dot(dir - p0, bitv));
+            float u = clamp(ph / 0.09, 0.0, 1.0);
+            vec2 head = vec2(mix(-0.24, 0.24, u), mix(0.14, -0.12, u));
+            vec2 tail = head - vec2(0.17, -0.09);
+            vec2 ab = head - tail;
+            float tt = clamp(dot(q - tail, ab) / max(dot(ab, ab), 1e-5), 0.0, 1.0);
+            float dd = length(q - (tail + ab * tt));
+            float streak = smoothstep(0.012, 0.001, dd) * (0.30 + 0.70 * tt) * sin(u * 3.14159);
+            col += vec3(0.86, 0.95, 1.0) * streak * night * 2.4;
+        }
+    }
+
+    // Soleil : disque, couronne et halo chaleureux.
     float sd = max(dot(dir, uSunDir), 0.0);
     float sunVis = smoothstep(-0.12, 0.02, sunHeight);
-    col += vec3(1.0, 0.82, 0.55) * (smoothstep(0.99955, 0.99985, sd) * 2.2 + pow(sd, 220.0) * 0.5 + pow(sd, 14.0) * 0.16) * sunVis;
-    // lune
+    col += vec3(1.0, 0.80, 0.50) * (smoothstep(0.99955, 0.99985, sd) * 2.3 + pow(sd, 240.0) * 0.55 + pow(sd, 16.0) * 0.18) * sunVis;
+    col += vec3(1.0, 0.48, 0.22) * pow(sd, 5.0) * sunset * 0.32;
+
+    // Lune : disque lumineux, cratères stylisés et large halo argenté.
     float md = max(dot(dir, -uSunDir), 0.0);
-    float moonVis = 1.0 - smoothstep(-0.05, 0.2, sunHeight);
-    col += vec3(0.72, 0.84, 1.0) * (smoothstep(0.99965, 0.99988, md) * 1.8 + pow(md, 140.0) * 0.22 + pow(md, 16.0) * 0.06) * moonVis;
-    // nuages stylisés (bandes douces)
-    if (h > 0.02) {
-        vec2 cuv = dir.xz / (h + 0.18) * 1.25 + vec2(uTime * 0.006, 0.0);
+    float moonVis = 1.0 - smoothstep(-0.06, 0.22, sunHeight);
+    float moonDisc = smoothstep(0.99958, 0.99986, md);
+    float crater = sin(dir.x * 900.0 + 1.3) * sin(dir.y * 820.0 - 0.7) + 0.5 * sin(dir.z * 760.0 + 2.1);
+    float moonTex = 0.88 + 0.12 * smoothstep(-0.4, 0.6, crater);
+    col += vec3(0.78, 0.88, 1.0) * (moonDisc * 2.05 * moonTex + pow(md, 260.0) * 0.72 + pow(md, 34.0) * 0.26 + pow(md, 7.0) * 0.075) * moonVis;
+
+    // Montagnes lointaines : deux chaînes en silhouette, brume bleutée et neiges éternelles.
+    {
+        vec2 az = normalize(dir.xz + vec2(1e-5));
+        float n1 = 0.5 + 0.5 * sin(az.x * 4.1 + az.y * 2.3 + 1.2);
+        float n2 = 0.5 + 0.5 * sin(az.x * 9.7 - az.y * 6.3 + 4.1 + n1 * 1.8);
+        float n3 = 0.5 + 0.5 * sin(az.y * 15.0 + az.x * 11.0 + 0.5);
+        float crestFar = 0.52 * n1 + 0.32 * n2 + 0.16 * n3;
+        float ridgeFar = 0.010 + 0.118 * pow(crestFar, 1.45);
+        float n4 = 0.5 + 0.5 * sin(az.x * 6.3 + az.y * 4.7 + 2.7);
+        float n5 = 0.5 + 0.5 * sin(az.x * 14.0 + az.y * 10.0 + 1.8 + n4 * 1.5);
+        float n6 = 0.5 + 0.5 * sin(az.y * 19.0 - az.x * 15.0 + 3.3);
+        float crestNear = 0.55 * n4 + 0.30 * n5 + 0.15 * n6;
+        float ridgeNear = 0.003 + 0.078 * pow(crestNear, 1.35);
+        if (h < ridgeFar && h > -0.08) {
+            vec3 farCol = mix(vec3(0.13, 0.19, 0.34), vec3(0.50, 0.62, 0.78), uDay);
+            farCol = mix(farCol, vec3(0.78, 0.46, 0.36), sunset * 0.55);
+            float snowLine = ridgeFar - 0.020;
+            float snow = smoothstep(0.060, 0.100, ridgeFar) * smoothstep(snowLine - 0.012, snowLine + 0.008, h);
+            farCol = mix(farCol, mix(vec3(0.36, 0.46, 0.66), vec3(0.93, 0.96, 1.0), uDay), snow * 0.78);
+            farCol = mix(farCol, hor, 0.18 * (1.0 - smoothstep(0.02, 0.12, ridgeFar - h)));
+            col = mix(col, farCol, smoothstep(0.0, 0.016, ridgeFar - h) * 0.94);
+        }
+        if (h < ridgeNear && h > -0.08) {
+            vec3 nearCol = mix(vec3(0.07, 0.11, 0.22), vec3(0.28, 0.42, 0.56), uDay);
+            nearCol = mix(nearCol, vec3(0.52, 0.31, 0.32), sunset * 0.50);
+            col = mix(col, nearCol, smoothstep(0.0, 0.010, ridgeNear - h) * 0.96);
+        }
+    }
+
+    // Nuages stylisés : plus contrastés au crépuscule et éclairés par la lune la nuit.
+    if (h > 0.03) {
+        vec2 cuv = dir.xz / (h + 0.20) * 1.25 + vec2(uTime * 0.005, 0.0);
         float c = sin(cuv.x * 3.1) * sin(cuv.y * 2.3 + 1.3) + sin((cuv.x + cuv.y) * 1.7) * 0.6;
-        float cloud = smoothstep(0.75, 1.1, c) * smoothstep(0.02, 0.22, h) * 0.34;
-        vec3 cloudCol = mix(vec3(0.22, 0.26, 0.36), vec3(1.0, 0.97, 0.92), uDay);
+        c += 0.35 * sin(cuv.x * 5.7 + 0.6) * sin(cuv.y * 4.3 - 1.1);
+        float cloud = smoothstep(0.68, 1.12, c) * smoothstep(0.055, 0.26, h) * 0.40;
+        float cloudShade = smoothstep(0.65, 1.35, c);
+        vec3 cloudCol = mix(vec3(0.17, 0.23, 0.40), vec3(1.0, 0.97, 0.93), uDay);
+        cloudCol = mix(cloudCol, vec3(0.42, 0.52, 0.82), night * 0.55 * cloudShade);
+        cloudCol = mix(cloudCol, vec3(1.0, 0.58, 0.38), sunset * 0.55 * (0.3 + 0.7 * towardSun));
         col = mix(col, cloudCol, cloud);
     }
     col = mix(col, uFogColor, uUnderwater * 0.85);
-    col = col / (1.0 + col * 0.22);
+    col = col / (1.0 + col * 0.20);
     o = vec4(col, 1.0);
 }
 )GLSL";
@@ -180,6 +294,51 @@ static const char* kLineFS = R"GLSL(#version 300 es
 precision mediump float;
 in vec4 vColor; out vec4 o;
 void main() { o = vColor; }
+)GLSL";
+
+static const char* kParticleVS = R"GLSL(#version 300 es
+precision highp float;
+uniform mat4 uViewProj;
+uniform vec3 uCamPos;
+uniform float uTime, uDay, uPixelScale;
+out vec3 vColor;
+out float vAlpha;
+float h11(float n) { return fract(sin(n * 127.1 + 311.7) * 43758.5453); }
+void main() {
+    float id = float(gl_VertexID) + 1.0;
+    float a = h11(id), b = h11(id * 2.13 + 5.0), c = h11(id * 3.71 + 11.0), d = h11(id * 5.31 + 23.0);
+    vec3 p;
+    p.x = uCamPos.x + (a - 0.5) * 34.0 + sin(uTime * (0.25 + 0.35 * d) + b * 31.0) * 2.4;
+    p.z = uCamPos.z + (b - 0.5) * 34.0 + cos(uTime * (0.22 + 0.30 * c) + a * 27.0) * 2.4;
+    p.y = uCamPos.y + (c - 0.55) * 14.0 + sin(uTime * (0.7 + 0.6 * d) + c * 19.0) * 1.1;
+    vec4 clip = uViewProj * vec4(p, 1.0);
+    gl_Position = clip;
+    float dist = distance(p, uCamPos);
+    float fade = smoothstep(2.0, 6.0, dist) * (1.0 - smoothstep(14.0, 19.0, dist));
+    float night = 1.0 - smoothstep(0.08, 0.55, uDay);
+    float pulse = 0.5 + 0.5 * sin(uTime * (1.4 + 2.2 * a) + b * 43.0);
+    vec3 firefly = mix(vec3(0.45, 1.0, 0.62), vec3(0.55, 0.88, 1.0), step(0.58, d));
+    vec3 pollen = mix(vec3(1.0, 0.86, 0.52), vec3(1.0, 0.72, 0.38), d);
+    vColor = mix(pollen, firefly, night) * mix(0.85, 1.25, pulse);
+    vAlpha = fade * mix(0.16, 0.95, night) * mix(0.75, 1.0, pulse);
+    gl_PointSize = clamp((mix(26.0, 58.0, night) * (0.8 + 0.5 * pulse)) / max(dist, 1.0), 1.5, 10.0) * uPixelScale;
+    if (clip.w <= 0.05) gl_PointSize = 0.0;
+}
+)GLSL";
+
+static const char* kParticleFS = R"GLSL(#version 300 es
+precision mediump float;
+in vec3 vColor;
+in float vAlpha;
+out vec4 o;
+void main() {
+    vec2 p = gl_PointCoord * 2.0 - 1.0;
+    float r2 = dot(p, p);
+    if (r2 > 1.0) discard;
+    float glow = exp(-r2 * 3.6);
+    float core = smoothstep(0.32, 0.0, r2);
+    o = vec4(vColor * (0.70 + 0.9 * core), vAlpha * glow);
+}
 )GLSL";
 
 static const char* kUiVS = R"GLSL(#version 300 es
@@ -286,7 +445,8 @@ bool Renderer::init() {
     cubeProg_ = link(kCubeVS, kCubeFS);
     lineProg_ = link(kLineVS, kLineFS);
     uiProg_ = link(kUiVS, kUiFS);
-    if (!worldProg_ || !skyProg_ || !cubeProg_ || !lineProg_ || !uiProg_) return false;
+    particleProg_ = link(kParticleVS, kParticleFS);
+    if (!worldProg_ || !skyProg_ || !cubeProg_ || !lineProg_ || !uiProg_ || !particleProg_) return false;
 
     wu_.viewProj = glGetUniformLocation(worldProg_, "uViewProj");
     wu_.camPos = glGetUniformLocation(worldProg_, "uCamPos");
@@ -314,6 +474,11 @@ bool Renderer::init() {
     cu_.daylight = glGetUniformLocation(cubeProg_, "uDaylight");
     lu_.mvp = glGetUniformLocation(lineProg_, "uMVP");
     uu_.screen = glGetUniformLocation(uiProg_, "uScreen"); uu_.tex = glGetUniformLocation(uiProg_, "uTex");
+    pu_.viewProj = glGetUniformLocation(particleProg_, "uViewProj");
+    pu_.camPos = glGetUniformLocation(particleProg_, "uCamPos");
+    pu_.time = glGetUniformLocation(particleProg_, "uTime");
+    pu_.day = glGetUniformLocation(particleProg_, "uDay");
+    pu_.pixelScale = glGetUniformLocation(particleProg_, "uPixelScale");
 
     TextureData terrain, items, font;
     buildTerrainAtlas(terrain);
@@ -337,7 +502,8 @@ void Renderer::shutdown() {
     if (cubeProg_) glDeleteProgram(cubeProg_);
     if (lineProg_) glDeleteProgram(lineProg_);
     if (uiProg_) glDeleteProgram(uiProg_);
-    worldProg_ = skyProg_ = cubeProg_ = lineProg_ = uiProg_ = 0;
+    if (particleProg_) glDeleteProgram(particleProg_);
+    worldProg_ = skyProg_ = cubeProg_ = lineProg_ = uiProg_ = particleProg_ = 0;
 }
 
 void Renderer::buildCubeAndLineBuffers() {
@@ -380,6 +546,7 @@ void Renderer::buildCubeAndLineBuffers() {
     glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(UiVert), (void*)0);
     glEnableVertexAttribArray(1); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(UiVert), (void*)(2 * sizeof(float)));
     glEnableVertexAttribArray(2); glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(UiVert), (void*)(4 * sizeof(float)));
+    glGenVertexArrays(1, &particleVao_);
     glBindVertexArray(0);
 }
 
@@ -402,7 +569,7 @@ void Renderer::skyColors(const ViewState& v, Vec3& zenith, Vec3& horizon, Vec3& 
     float ang = (v.timeOfDay - 0.25f) * 2.0f * PI;
     sunDir = normalize(Vec3{std::cos(ang) * 0.92f, std::sin(ang), 0.36f});
     day = v.dayFactor;
-    zenith = {0.16f, 0.42f, 0.78f}; horizon = {0.68f, 0.83f, 0.92f};
+    zenith = {0.13f, 0.38f, 0.80f}; horizon = {0.72f, 0.86f, 0.95f};
 }
 
 void Renderer::drawSky(const ViewState& v) {
@@ -416,7 +583,7 @@ void Renderer::drawSky(const ViewState& v) {
     glUniform3f(su_.sunDir, sunDir.x, sunDir.y, sunDir.z);
     glUniform1f(su_.day, day); glUniform1f(su_.time, v.domeTime);
     glUniform3f(su_.zenithDay, zen.x, zen.y, zen.z); glUniform3f(su_.horizonDay, hor.x, hor.y, hor.z);
-    glUniform3f(su_.zenithNight, 0.008f, 0.014f, 0.040f); glUniform3f(su_.horizonNight, 0.028f, 0.045f, 0.095f);
+    glUniform3f(su_.zenithNight, 0.012f, 0.024f, 0.075f); glUniform3f(su_.horizonNight, 0.050f, 0.085f, 0.175f);
     glUniform3f(su_.fog, v.fogColor.x, v.fogColor.y, v.fogColor.z);
     glUniform1f(su_.underwater, v.underwater ? 1.0f : 0.0f);
     glBindVertexArray(skyVao_);
@@ -449,8 +616,9 @@ void Renderer::drawChunks(const ViewState& v, const Mat4& viewProj, bool water) 
     glUniform1f(wu_.day, v.dayFactor);
     glUniform1f(wu_.time, v.domeTime);
     glUniform1i(wu_.mode, water ? 1 : 0);
-    glUniform3f(wu_.dayAmbient, 0.97f, 0.94f, 0.87f);
-    glUniform3f(wu_.nightTint, 0.17f, 0.21f, 0.36f);
+    glUniform3f(wu_.dayAmbient, 1.0f, 0.96f, 0.88f);
+    // Nuit lunaire bleutée mais lisible : on doit pouvoir explorer et admirer les reliefs.
+    glUniform3f(wu_.nightTint, 0.27f, 0.34f, 0.58f);
 
     auto& map = water ? waterMeshes_ : solidMeshes_;
     Vec3 fwd = v.cam.forward();
@@ -646,6 +814,24 @@ void Renderer::drawEntities(const ViewState& v, const Mat4& viewProj) {
         default: break;
         }
     }
+}
+
+void Renderer::drawParticles(const ViewState& v, const Mat4& viewProj) {
+    if (v.underwater) return;
+    glUseProgram(particleProg_);
+    glUniformMatrix4fv(pu_.viewProj, 1, GL_FALSE, viewProj.m);
+    glUniform3f(pu_.camPos, v.cam.eye.x, v.cam.eye.y, v.cam.eye.z);
+    glUniform1f(pu_.time, v.domeTime);
+    glUniform1f(pu_.day, v.dayFactor);
+    glUniform1f(pu_.pixelScale, std::max(1.0f, float(fbH_) / 540.0f));
+    glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthMask(GL_FALSE);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    glBindVertexArray(particleVao_);
+    glDrawArrays(GL_POINTS, 0, 56);
+    glDepthMask(GL_TRUE);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glBindVertexArray(0);
 }
 
 void Renderer::drawEchoStructures(const ViewState& v, const Mat4& viewProj) {
@@ -851,6 +1037,8 @@ void Renderer::renderWorld(const ViewState& view) {
     glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     drawEntities(v, viewProj);
+    // Lucioles (nuit) et pollen doré (jour) : points additifs sans écriture profondeur
+    drawParticles(v, viewProj);
     glEnable(GL_CULL_FACE);
     glDisable(GL_BLEND);
     // Eau (triée loin → proche, sans écriture profondeur)

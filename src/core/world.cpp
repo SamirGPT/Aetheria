@@ -734,18 +734,47 @@ std::vector<std::pair<BlockPos, BlockPos>> World::beaconLinks() const {
 }
 
 Vec3 World::findSpawn() {
-    for (int ring = 0; ring <= 512; ring += 8) {
+    // Choisit un vallon plat (Plaines ou Forêt) offrant une belle vue sur les montagnes
+    // environnantes, pour que le joueur découvre les reliefs dès son apparition.
+    Vec3 best{}, fallback{};
+    bool haveBest = false, haveFallback = false;
+    float bestScore = -1e9f;
+    for (int ring = 0; ring <= 400; ring += 8) {
         int samples = ring == 0 ? 1 : 16;
         for (int i = 0; i < samples; ++i) {
             float ang = float(i) * (2.0f * PI / float(samples));
             int x = int(std::round(std::cos(ang) * ring));
             int z = int(std::round(std::sin(ang) * ring));
             TerrainColumn col = terrainAt(x, z);
-            if ((col.biome == Biome::Plaines || col.biome == Biome::Foret) && col.height > SEA_LEVEL + 2 && col.height < 58) {
-                return {x + 0.5f, float(col.height + 1) + 0.02f, z + 0.5f};
+            if ((col.biome != Biome::Plaines && col.biome != Biome::Foret) || col.height <= SEA_LEVEL + 3 || col.height >= 56) continue;
+            // Évite de faire apparaître le joueur au-dessus d'une bouche de grotte.
+            if (noise_.noise2(x * 0.030f + 311.0f, z * 0.030f - 127.0f) > 0.26f) continue;
+            Vec3 pos{x + 0.5f, float(col.height + 1) + 0.02f, z + 0.5f};
+            if (!haveFallback) { fallback = pos; haveFallback = true; }
+            int hmin = col.height, hmax = col.height;
+            const int ox[6] = {4, -4, 0, 0, 3, -3}, oz[6] = {0, 0, 4, -4, 3, -3};
+            for (int k = 0; k < 6; ++k) {
+                int hh = terrainAt(x + ox[k], z + oz[k]).height;
+                hmin = std::min(hmin, hh); hmax = std::max(hmax, hh);
             }
+            int rough = hmax - hmin;
+            if (rough > 6) continue;
+            int peak = col.height;
+            for (int k = 0; k < 8; ++k) {
+                float a = float(k) * (2.0f * PI / 8.0f) + 0.35f;
+                for (int rad : {58, 82, 108}) {
+                    peak = std::max(peak, terrainAt(x + int(std::round(std::cos(a) * rad)), z + int(std::round(std::sin(a) * rad))).height);
+                }
+            }
+            float score = float(peak) * 0.85f - float(rough) * 2.2f - float(ring) * 0.035f;
+            if (peak >= 66) score += 9.0f;
+            if (col.biome == Biome::Foret) score += 1.5f;
+            if (!haveBest || score > bestScore) { best = pos; bestScore = score; haveBest = true; }
         }
+        if (haveBest && ring >= 120) break; // un bon vallon proche suffit
     }
+    if (haveBest) return best;
+    if (haveFallback) return fallback;
     int h = terrainAt(0, 0).height;
     return {0.5f, float(std::max(h, SEA_LEVEL) + 1) + 0.02f, 0.5f};
 }

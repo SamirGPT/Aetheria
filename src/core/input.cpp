@@ -161,21 +161,24 @@ void Input::injectKey(int keyCode, bool down) {
     RawEvent ev; ev.type = down ? RawType::KeyDown : RawType::KeyUp; ev.keyCode = keyCode; push(ev);
 }
 void Input::injectTap(float x, float y, int32_t id, bool touch) {
+    id = std::clamp(id, 0, 9);
     if (touch) {
-        RawEvent ev; ev.type = RawType::Motion; ev.action = 0; ev.changedIndex = 0; ev.numPointers = 1; ev.pointers[0] = {0, x, y}; push(ev);
+        RawEvent ev; ev.type = RawType::Motion; ev.action = 0; ev.changedIndex = id; ev.numPointers = 1; ev.pointers[0] = {id, x, y}; push(ev);
     } else {
         RawEvent mv; mv.type = RawType::Motion; mv.mouse = true; mv.action = 2; mv.pointers[0] = {0, x, y}; push(mv);
         injectMouseButton(x, y, 1, true);
     }
 }
 void Input::injectMove(float x, float y, int32_t id, bool touch) {
-    RawEvent ev; ev.type = RawType::Motion; ev.action = 2; ev.changedIndex = 0; ev.numPointers = 1; ev.pointers[0] = {(touch ? 0 : 0), x, y};
+    id = std::clamp(id, 0, 9);
+    RawEvent ev; ev.type = RawType::Motion; ev.action = 2; ev.changedIndex = id; ev.numPointers = 1; ev.pointers[0] = {(touch ? id : 0), x, y};
     if (!touch) ev.mouse = true;
     push(ev);
 }
 void Input::injectRelease(float x, float y, int32_t id, bool touch) {
+    id = std::clamp(id, 0, 9);
     if (touch) {
-        RawEvent ev; ev.type = RawType::Motion; ev.action = 1; ev.changedIndex = 0; ev.numPointers = 1; ev.pointers[0] = {0, x, y}; push(ev);
+        RawEvent ev; ev.type = RawType::Motion; ev.action = 1; ev.changedIndex = id; ev.numPointers = 1; ev.pointers[0] = {id, x, y}; push(ev);
     } else {
         injectMouseButton(x, y, 0, false);
     }

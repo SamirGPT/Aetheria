@@ -105,6 +105,7 @@ private:
     void drawChunks(const ViewState& v, const Mat4& viewProj, bool water);
     void drawSky(const ViewState& v);
     void drawEntities(const ViewState& v, const Mat4& viewProj);
+    void drawParticles(const ViewState& v, const Mat4& viewProj);
     void emitCube(const Mat4& mvp, const Mat4& model, Vec3 localMin, Vec3 size, uint32_t color, float light, const Vec3& camPos, float fogStart, float fogEnd, const Vec3& fogColor, float alpha = 1.0f);
     void emitRotatedCube(const Mat4& mvp, const Mat4& parent, float ox, float oy, float oz, float sx, float sy, float sz, float rx, float ry, float rz, uint32_t color, const Vec3& camPos, float fogStart, float fogEnd, const Vec3& fogColor, float alpha = 1.0f);
     void line(const Vec3& a, const Vec3& b, uint32_t color);
@@ -118,7 +119,9 @@ private:
 
     int fbW_ = 0, fbH_ = 0;
     // programmes
-    GLuint worldProg_ = 0, skyProg_ = 0, cubeProg_ = 0, lineProg_ = 0, uiProg_ = 0;
+    GLuint worldProg_ = 0, skyProg_ = 0, cubeProg_ = 0, lineProg_ = 0, uiProg_ = 0, particleProg_ = 0;
+    struct ParticleUniforms { GLint viewProj, camPos, time, day, pixelScale; } pu_{};
+    GLuint particleVao_ = 0;
     struct WorldUniforms { GLint viewProj, camPos, atlas, day, fogColor, fogStart, fogEnd, time, mode, dayAmbient, nightTint; } wu_{};
     struct SkyUniforms { GLint fwd, right, up, tanHalf, aspect, sunDir, day, zenithDay, horizonDay, zenithNight, horizonNight, fog, underwater, time; } su_{};
     struct CubeUniforms { GLint mvp, model, color, normalMat, camPos, fogColor, fogStart, fogEnd, daylight; } cu_{};

@@ -11,6 +11,7 @@
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <jni.h>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -34,6 +35,13 @@ namespace {
 
 struct App {
     ANativeActivity* activity = nullptr;
+
+    // Correspondance identifiant Android stable (pointerId) → slot tactile Aetheria (0..9).
+    // Android réutilise les pointerId et peut dépasser 9 : les slots restent stables pour
+    // chaque doigt, y compris quand un autre doigt se lève (multi-touch joystick + regard).
+    // Accédé uniquement depuis le thread de lecture de la file d'entrée.
+    std::array<int32_t, 10> ptrSlotPid{};
+    App() { ptrSlotPid.fill(-1); }
 
     // Fenêtre (protégée par winMutex)
     std::mutex winMutex;
@@ -110,6 +118,19 @@ void applyImmersiveFromThread(ANativeActivity* a) {
 // ---------------------------------------------------------------------------
 // Conversion des événements Android → RawEvent Aetheria
 // ---------------------------------------------------------------------------
+int slotForPointerId(App* app, int32_t pid, bool allocate) {
+    for (int s = 0; s < 10; ++s) if (app->ptrSlotPid[s] == pid) return s;
+    if (!allocate) return -1;
+    for (int s = 0; s < 10; ++s) {
+        if (app->ptrSlotPid[s] < 0) { app->ptrSlotPid[s] = pid; return s; }
+    }
+    return -1;
+}
+void releasePointerId(App* app, int32_t pid) {
+    for (int s = 0; s < 10; ++s) if (app->ptrSlotPid[s] == pid) app->ptrSlotPid[s] = -1;
+}
+void releaseAllPointerIds(App* app) { app->ptrSlotPid.fill(-1); }
+
 int32_t handleInputEvent(App* app, AInputEvent* ev) {
     if (!ev) return 0;
     const int32_t type = AInputEvent_getType(ev);
@@ -132,7 +153,7 @@ int32_t handleInputEvent(App* app, AInputEvent* ev) {
         const int32_t masked = action & AMOTION_EVENT_ACTION_MASK;
 
         // --- manette
-        if ((source & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD || (source & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK) {
+        if (motionSourceIsGamepad(source)) {
             RawEvent r;
             r.type = RawType::GamepadMotion;
             r.axes[GPAX_X] = AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_X, 0);
@@ -147,8 +168,8 @@ int32_t handleInputEvent(App* app, AInputEvent* ev) {
             return 1;
         }
 
-        // --- souris / trackpad
-        if (source & AINPUT_SOURCE_MOUSE) {
+        // --- souris / trackpad (masque complet : le tactile partage le bit 0x2)
+        if (motionSourceIsMouse(source)) {
             RawEvent r;
             r.type = RawType::Motion;
             r.mouse = true;
@@ -164,8 +185,10 @@ int32_t handleInputEvent(App* app, AInputEvent* ev) {
             if (masked == AMOTION_EVENT_ACTION_DOWN && (AMotionEvent_getButtonState(ev) & 0x1f) == 0) mapped |= 1;
             if (masked == AMOTION_EVENT_ACTION_UP && mapped == 0) mapped = 0;
             r.buttonState = mapped;
-            r.relativeX = AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_RELATIVE_X, 0);
-            r.relativeY = AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_RELATIVE_Y, 0);
+            // La position absolue fournit déjà le déplacement ; AXIS_RELATIVE_X/Y s'y ajouterait
+            // et doublerait la rotation de la caméra sur les appareils qui exposent les deux.
+            r.relativeX = 0;
+            r.relativeY = 0;
             app->input.push(r);
             return 1;
         }
@@ -174,24 +197,48 @@ int32_t handleInputEvent(App* app, AInputEvent* ev) {
         RawEvent r;
         r.type = RawType::Motion;
         r.mouse = false;
-        if (masked == AMOTION_EVENT_ACTION_DOWN || masked == AMOTION_EVENT_ACTION_POINTER_DOWN) {
-            r.action = 0;
-            r.changedIndex = (action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
-        } else if (masked == AMOTION_EVENT_ACTION_UP || masked == AMOTION_EVENT_ACTION_POINTER_UP) {
-            r.action = 1;
-            r.changedIndex = (action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
-        } else if (masked == AMOTION_EVENT_ACTION_MOVE) {
-            r.action = 2;
-            r.changedIndex = 0;
-        } else {
-            r.action = 5; // cancel / outside
-        }
+        const int changedIndex = (action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
         size_t n = AMotionEvent_getPointerCount(ev);
         if (n > 10) n = 10;
         r.numPointers = int32_t(n);
-        for (size_t i = 0; i < n; ++i) {
-            // On utilise l'index du pointeur comme identifiant (0..9), cohérent avec changedIndex.
-            r.pointers[i] = {int32_t(i), AMotionEvent_getX(ev, i), AMotionEvent_getY(ev, i)};
+        if (masked == AMOTION_EVENT_ACTION_DOWN || masked == AMOTION_EVENT_ACTION_POINTER_DOWN) {
+            r.action = 0;
+            int changedSlot = -1;
+            for (size_t i = 0; i < n; ++i) {
+                int32_t pid = AMotionEvent_getPointerId(ev, i);
+                int slot = slotForPointerId(app, pid, true);
+                if (slot < 0) slot = int(i) % 10;
+                if (int(i) == changedIndex) changedSlot = slot;
+                r.pointers[i] = {slot, AMotionEvent_getX(ev, i), AMotionEvent_getY(ev, i)};
+            }
+            r.changedIndex = changedSlot >= 0 ? changedSlot : 0;
+        } else if (masked == AMOTION_EVENT_ACTION_UP || masked == AMOTION_EVENT_ACTION_POINTER_UP) {
+            r.action = 1;
+            int changedSlot = -1;
+            for (size_t i = 0; i < n; ++i) {
+                int32_t pid = AMotionEvent_getPointerId(ev, i);
+                int slot = slotForPointerId(app, pid, false);
+                if (slot < 0) slot = int(i) % 10;
+                if (int(i) == changedIndex) changedSlot = slot;
+                r.pointers[i] = {slot, AMotionEvent_getX(ev, i), AMotionEvent_getY(ev, i)};
+            }
+            r.changedIndex = changedSlot >= 0 ? changedSlot : 0;
+            if (size_t(changedIndex) < size_t(AMotionEvent_getPointerCount(ev))) {
+                releasePointerId(app, AMotionEvent_getPointerId(ev, changedIndex));
+            }
+        } else if (masked == AMOTION_EVENT_ACTION_MOVE) {
+            r.action = 2;
+            r.changedIndex = 0;
+            for (size_t i = 0; i < n; ++i) {
+                int32_t pid = AMotionEvent_getPointerId(ev, i);
+                int slot = slotForPointerId(app, pid, true);
+                if (slot < 0) slot = int(i) % 10;
+                r.pointers[i] = {slot, AMotionEvent_getX(ev, i), AMotionEvent_getY(ev, i)};
+            }
+        } else {
+            r.action = 5; // cancel / outside
+            for (size_t i = 0; i < n; ++i) r.pointers[i] = {int32_t(i), AMotionEvent_getX(ev, i), AMotionEvent_getY(ev, i)};
+            releaseAllPointerIds(app);
         }
         app->input.push(r);
         return 1;

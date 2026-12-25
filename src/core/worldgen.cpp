@@ -32,16 +32,21 @@ TerrainColumn World::terrainAt(int wx, int wz) const {
         height = clampf(height, 14.0f, 37.0f);
     } else {
         float land = smoothstepf(-0.14f, 0.26f, cont);
-        float base = 38.0f + land * 9.0f + detail * 4.5f;
-        float mountain = smoothstepf(0.16f, 0.58f, cont) * smoothstepf(0.42f, 0.82f, ridge);
-        base += mountain * 32.0f;
+        float base = 38.0f + land * 8.5f + detail * 4.2f;
+        // Chaînes de montagnes : plus fréquentes et plus hautes, avec crêtes secondaires acérées.
+        float rangeMask = smoothstepf(-0.04f, 0.36f, cont);
+        float ridgeMask = smoothstepf(0.20f, 0.70f, ridge);
+        float mountain = rangeMask * ridgeMask;
+        float crags = noise_.ridged2(fx * 0.011f + 13.0f, fz * 0.011f + 7.0f, 3);
+        base += mountain * 44.0f;
+        base += mountain * smoothstepf(0.30f, 0.88f, crags) * 9.0f;
         base += noise_.fbm2(fx * 0.008f + 80.0f, fz * 0.008f - 20.0f, 4) * 6.0f * smoothstepf(0.05f, 0.55f, ridge + land * 0.35f);
         height = clampf(base, 8.0f, float(WORLD_H - 7));
     }
     out.height = int(std::floor(height));
 
     if (out.height <= SEA_LEVEL + 1 && cont < -0.035f) out.biome = Biome::Ocean;
-    else if (out.height >= 62 || temp < -0.52f) out.biome = Biome::Pics;
+    else if (out.height >= 60 || temp < -0.52f) out.biome = Biome::Pics;
     else if (temp > 0.30f && hum < -0.36f && cont > 0.02f) out.biome = Biome::Braise;
     else if (temp > 0.24f && hum < 0.04f) out.biome = Biome::Desert;
     else if (hum > 0.07f) out.biome = Biome::Foret;
@@ -51,6 +56,22 @@ TerrainColumn World::terrainAt(int wx, int wz) const {
 
 namespace {
 inline uint32_t h3(int x, int y, int z, uint32_t seed) { return hash3i(x, y, z, seed); }
+}
+
+bool World::surfaceCaveOpening(int wx, int wz) const {
+    TerrainColumn tc = terrainAt(wx, wz);
+    if (tc.biome == Biome::Ocean || tc.height <= SEA_LEVEL + 3 || tc.height >= 78) return false;
+    float mouth = noise_.noise2(wx * 0.030f + 311.0f, wz * 0.030f - 127.0f);
+    if (mouth <= 0.42f) return false;
+    int h = tc.height;
+    for (int y = h - 2; y <= h; ++y) {
+        float sp = noise_.noise3(wx * 0.055f, y * 0.075f, wz * 0.055f);
+        float ch = noise_.noise3(wx * 0.032f + 41.3f, y * 0.055f + 17.7f, wz * 0.032f - 73.1f);
+        float wide = (y >= h - 2) ? 0.095f : 0.062f;
+        float cmin = (y >= h - 2) ? -0.35f : -0.28f;
+        if (std::fabs(sp) < wide && ch > cmin) return true;
+    }
+    return false;
 }
 
 void World::generateChunk(Chunk& c) {
@@ -108,20 +129,26 @@ void World::generateChunk(Chunk& c) {
         }
     }
 
-    // 2. Grottes (tunnels spaghetti + cavernes)
+    // 2. Grottes (tunnels spaghetti + cavernes) et bouches éventuelles en surface
     for (int lz = 0; lz < CHUNK_W; ++lz) {
         for (int lx = 0; lx < CHUNK_W; ++lx) {
             int wx = bx + lx, wz = bz + lz;
             int h = heights[lz][lx];
-            int caveTop = std::min(h - 3, 72);
+            Biome colBiome = cols[lz][lx].biome;
+            float mouth = noise_.noise2(wx * 0.030f + 311.0f, wz * 0.030f - 127.0f);
+            bool mouthCol = mouth > 0.42f && h > SEA_LEVEL + 3 && h < 78 && colBiome != Biome::Ocean;
+            int caveTop = std::min(h - (mouthCol ? 0 : 3), mouthCol ? h : 72);
             if (caveTop < 3) continue;
             for (int y = 2; y <= caveTop; ++y) {
                 float sp = noise_.noise3(wx * 0.055f, y * 0.075f, wz * 0.055f);
                 float ch = noise_.noise3(wx * 0.032f + 41.3f, y * 0.055f + 17.7f, wz * 0.032f - 73.1f);
                 float ch2 = noise_.noise3(wx * 0.021f - 13.0f, y * 0.04f + 5.0f, wz * 0.021f + 29.0f);
-                bool carve = (std::fabs(sp) < 0.062f && ch > -0.28f) ||
-                             (ch > 0.30f && ch2 > 0.08f && y < std::min(caveTop, 42));
-                if (carve) {
+                bool nearTop = mouthCol && y >= h - 2;
+                float wide = nearTop ? 0.095f : 0.062f;
+                float cmin = nearTop ? -0.35f : -0.28f;
+                bool tube = std::fabs(sp) < wide && ch > cmin;
+                bool room = ch > 0.30f && ch2 > 0.08f && y < std::min(caveTop, 42);
+                if (tube || room) {
                     int i = c.idx(lx, y, lz);
                     uint8_t cur = c.blocks[i];
                     if (cur != BLOCK_BEDROCK && cur != BLOCK_WATER) c.blocks[i] = BLOCK_AIR;
@@ -169,6 +196,7 @@ void World::generateChunk(Chunk& c) {
         uint32_t hh = h3(wx, 91, wz, seed_ ^ 0xCAFE01u);
         if ((hh % 1000u) < 14u) {
             int h = heights[lz][lx];
+            if (c.blocks[c.idx(lx, h, lz)] != BLOCK_SAND) continue; // évite un cactus flottant au-dessus d'une bouche de grotte
             int ch = 2 + int((hh >> 12) % 2u);
             for (int k = 1; k <= ch && h + k < WORLD_H - 2; ++k) putInChunk(wx, h + k, wz, BLOCK_CACTUS, false);
         }
@@ -187,6 +215,8 @@ void World::generateChunk(Chunk& c) {
                 if (tc.biome != Biome::Foret && tc.biome != Biome::Plaines) continue;
                 if (tc.biome == Biome::Foret && k >= 5) continue;
                 if (tc.biome == Biome::Plaines && k >= 2) continue;
+                // Pas d'arbre au-dessus d'une bouche de grotte (surface éventrée).
+                if (noise_.noise2(tx * 0.030f + 311.0f, tz * 0.030f - 127.0f) > 0.42f && tc.height > SEA_LEVEL + 3) continue;
                 int h = std::clamp(tc.height, 6, WORLD_H - 10);
                 int baseY = h + 1;
                 int trunkH = 4 + int((th >> 16) % 3u);

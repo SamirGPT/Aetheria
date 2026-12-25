@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <cstdlib>
 
 namespace aetheria {
 
@@ -26,7 +28,6 @@ Game::~Game() {
 
 bool Game::init(const std::string& saveDir, int fbW, int fbH) {
     saveDir_ = saveDir;
-    savePath_ = saveDir_ + "/aetheria_save.bin";
     fbW_ = fbW; fbH_ = fbH;
     renderer_.resize(fbW_, fbH_);
     updateLayout();
@@ -38,6 +39,8 @@ bool Game::init(const std::string& saveDir, int fbW, int fbH) {
         delete audioDev_;
         audioDev_ = nullptr;
     }
+    loadSettings();
+    savePath_ = slotSavePath(currentSlot_);
     hasSave_ = fileExists(savePath_);
     state_ = GameState::Title;
     initialized_ = true;
@@ -76,6 +79,158 @@ bool Game::hasSave() const {
     return fileExists(savePath_);
 }
 
+// ---------------------------------------------------------------------------
+// Paramètres persistants & multi-mondes
+// ---------------------------------------------------------------------------
+void Game::loadSettings() {
+    fov_ = 68.0f; renderDist_ = 4; touchSens_ = 1.0f; mouseSens_ = 1.0f; touchMode_ = 1; currentSlot_ = 1;
+    FILE* f = std::fopen(settingsPath().c_str(), "rb");
+    if (!f) return;
+    char line[160];
+    while (std::fgets(line, sizeof(line), f)) {
+        char key[48], val[64];
+        if (std::sscanf(line, "%47[^=]=%63s", key, val) != 2) continue;
+        if (std::strcmp(key, "dist") == 0) renderDist_ = std::clamp(std::atoi(val), 2, 8);
+        else if (std::strcmp(key, "touchmode") == 0) touchMode_ = std::clamp(std::atoi(val), 0, 2);
+        else if (std::strcmp(key, "slot") == 0) currentSlot_ = std::clamp(std::atoi(val), 1, SAVE_SLOTS);
+        else if (std::strcmp(key, "fov") == 0) fov_ = clampf(float(std::atof(val)), 55.0f, 95.0f);
+        else if (std::strcmp(key, "touchsens") == 0) touchSens_ = clampf(float(std::atof(val)), 0.4f, 2.0f);
+        else if (std::strcmp(key, "mousesens") == 0) mouseSens_ = clampf(float(std::atof(val)), 0.4f, 2.0f);
+    }
+    std::fclose(f);
+}
+
+void Game::saveSettings() const {
+    if (saveDir_.empty()) return;
+    std::string tmp = settingsPath() + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    std::fprintf(f, "fov=%.2f\ndist=%d\ntouchsens=%.3f\nmousesens=%.3f\ntouchmode=%d\nslot=%d\n",
+                 fov_, renderDist_, touchSens_, mouseSens_, touchMode_, currentSlot_);
+    std::fclose(f);
+    std::rename(tmp.c_str(), settingsPath().c_str());
+}
+
+void Game::setTouchControlsMode(int m) {
+    touchMode_ = std::clamp(m, 0, 2);
+    saveSettings();
+    updateTouchVisibility();
+}
+
+void Game::resetSettings() {
+    fov_ = 68.0f; renderDist_ = 4; touchSens_ = 1.0f; mouseSens_ = 1.0f; touchMode_ = 1;
+    saveSettings();
+    updateTouchVisibility();
+}
+
+std::string Game::slotSavePath(int slot) const {
+    if (slot <= 1) return saveDir_ + "/aetheria_save.bin";
+    return saveDir_ + "/aetheria_save_" + std::to_string(slot) + ".bin";
+}
+
+bool Game::hasSlotSave(int slot) const {
+    if (slot < 1 || slot > SAVE_SLOTS) return false;
+    return fileExists(slotSavePath(slot));
+}
+
+bool Game::readSlotInfo(int slot, SaveData& out) const {
+    if (slot < 1 || slot > SAVE_SLOTS) return false;
+    std::string err;
+    return readSaveFile(slotSavePath(slot), out, &err);
+}
+
+void Game::refreshWorldInfos() {
+    for (int i = 0; i < SAVE_SLOTS; ++i) {
+        WorldSlotInfo& info = worldInfos_[i];
+        info = WorldSlotInfo{};
+        std::string p = slotSavePath(i + 1);
+        FILE* f = std::fopen(p.c_str(), "rb");
+        if (!f) continue;
+        std::fclose(f);
+        info.exists = true;
+        SaveData d;
+        if (readSaveFile(p, d, nullptr)) {
+            info.readable = true;
+            info.seed = d.seed; info.dayCount = d.dayCount; info.timeOfDay = d.timeOfDay;
+            info.health = d.health; info.edits = d.edits.size();
+        }
+    }
+}
+
+bool Game::deleteSlot(int slot) {
+    if (slot < 1 || slot > SAVE_SLOTS) return false;
+    std::string p = slotSavePath(slot);
+    bool existed = fileExists(p);
+    std::remove(p.c_str());
+    if (slot == currentSlot_) hasSave_ = fileExists(savePath_);
+    if (existed) refreshWorldInfos();
+    return existed;
+}
+
+void Game::selectSlot(int slot) {
+    currentSlot_ = std::clamp(slot, 1, SAVE_SLOTS);
+    savePath_ = slotSavePath(currentSlot_);
+    hasSave_ = fileExists(savePath_);
+    saveSettings();
+}
+
+void Game::openSettings() {
+    if (state_ == GameState::Settings) return;
+    settingsReturn_ = state_;
+    state_ = GameState::Settings;
+    touchRoles_.clear();
+    audio_.play(SND_UI, 0.6f);
+}
+
+void Game::openWorlds() {
+    if (state_ != GameState::Title) return;
+    worldsReturn_ = state_;
+    selectedWorldSlot_ = currentSlot_;
+    refreshWorldInfos();
+    state_ = GameState::Worlds;
+    touchRoles_.clear();
+    audio_.play(SND_UI, 0.6f);
+}
+
+void Game::openSeedEditor(int slot) {
+    seedEditSlot_ = std::clamp(slot, 1, SAVE_SLOTS);
+    uint32_t seed = uint32_t(std::chrono::steady_clock::now().time_since_epoch().count() & 0x7fffffff);
+    seed = uint32_t(hash32(seed ^ 0x9E3779B9u) & 0x7fffffffu);
+    if (seed == 0) seed = 1;
+    seedEditValue_ = seed;
+    seedEditText_ = std::to_string(seedEditValue_);
+    state_ = GameState::WorldSeed;
+    touchRoles_.clear();
+    audio_.play(SND_UI, 0.6f);
+}
+
+void Game::seedEditorAppend(int digit) {
+    if (digit < 0 || digit > 9) return;
+    uint64_t val = uint64_t(seedEditValue_) * 10ull + uint64_t(digit);
+    if (val > 0xFFFFFFFFull) return;
+    if (seedEditValue_ == 0 && digit == 0) { seedEditText_.clear(); seedEditValue_ = 0; return; }
+    seedEditValue_ = uint32_t(val);
+    seedEditText_ = std::to_string(seedEditValue_);
+}
+
+void Game::commitSeedEditor() {
+    uint32_t seed = seedEditValue_;
+    if (seed == 0) {
+        seed = uint32_t(std::chrono::steady_clock::now().time_since_epoch().count() & 0x7fffffff);
+        seed = uint32_t(hash32(seed ^ 0xA53C9E1u) & 0x7fffffffu);
+        if (seed == 0) seed = 1;
+    }
+    int slot = seedEditSlot_;
+    audio_.play(SND_UI, 0.7f);
+    startNewGameInSlot(slot, seed);
+}
+
+int Game::discoveredBiomeCount() const {
+    int n = 0;
+    for (int i = 0; i < int(Biome::Count); ++i) if (discoveredBiomes_ & (1u << i)) ++n;
+    return n;
+}
+
 void Game::updateDayFactor() {
     float sunH = std::sin((timeOfDay_ - 0.25f) * 2.0f * PI);
     dayFactor_ = smoothstepf(-0.12f, 0.16f, sunH);
@@ -86,7 +241,7 @@ void Game::onBackground() {
         saveGame();
         state_ = GameState::Paused;
         touchRoles_.clear();
-    } else if (state_ == GameState::Inventory) {
+    } else if (state_ == GameState::Inventory || (state_ == GameState::Settings && settingsReturn_ == GameState::Paused)) {
         saveGame();
     }
 }
@@ -95,7 +250,22 @@ void Game::onBackground() {
 // Cycle de partie
 // ---------------------------------------------------------------------------
 bool Game::startNewGame(uint32_t seed) {
+    return startNewGameInSlot(currentSlot_, seed);
+}
+
+bool Game::startNewGameInSlot(int slot, uint32_t seed) {
     if (!initialized_) return false;
+    if (slot < 1 || slot > SAVE_SLOTS) slot = 1;
+    // Une nouvelle partie dans un emplacement remplace l'ancien monde qui y dormait.
+    if (slot == currentSlot_) {
+        std::remove(savePath_.c_str());
+        hasSave_ = false;
+    } else {
+        selectSlot(slot);
+        std::remove(savePath_.c_str());
+        hasSave_ = false;
+    }
+    saveSettings();
     pendingSeed_ = seed ? seed : 1;
     pendingHasSave_ = false;
     world_.reset(pendingSeed_);
@@ -120,6 +290,8 @@ bool Game::startNewGame(uint32_t seed) {
     echoPulse_ = 0; worldTime_ = 8.0f; toasts_.clear(); uiButtons_.clear(); touchButtons_.clear(); touchRoles_.clear();
     invTab_ = InvTab::Bag; invSelectedSlot_ = -1; selectedRecipe_ = 0; recipePage_ = 0; craftMessage_.clear();
     echoAction_ = EchoAction::None; inDome_ = false; hit_ = {}; lastBreakBlock_ = 0;
+    discoveredBiomes_ = 0; lastBiome_ = -1; biomeCheckTimer_ = 0.0f;
+    nearWarmth_ = false; warmthCheckTimer_ = 0.0f; warmthMsgCd_ = 0.0f;
     loadingTime_ = 0.0f; loadingPct_ = 0.0f;
     state_ = GameState::Loading;
     return true;
@@ -157,7 +329,13 @@ void Game::applySaveData(const SaveData& d) {
 }
 
 bool Game::continueGame() {
+    return continueSlot(currentSlot_);
+}
+
+bool Game::continueSlot(int slot) {
     if (!initialized_) return false;
+    if (slot < 1 || slot > SAVE_SLOTS) return false;
+    if (slot != currentSlot_) selectSlot(slot);
     SaveData d; std::string err;
     if (!readSaveFile(savePath_, d, &err)) {
         addMessage("Lecture impossible : " + err, 0xFF6A6AFFu);
@@ -176,13 +354,17 @@ bool Game::continueGame() {
     echoPulse_ = 0; worldTime_ = 0; toasts_.clear(); uiButtons_.clear(); touchButtons_.clear(); touchRoles_.clear();
     invTab_ = InvTab::Bag; invSelectedSlot_ = -1; selectedRecipe_ = 0; recipePage_ = 0; craftMessage_.clear();
     echoAction_ = EchoAction::None; inDome_ = false; hit_ = {};
+    discoveredBiomes_ = 0; lastBiome_ = -1; biomeCheckTimer_ = 0.0f;
+    nearWarmth_ = false; warmthCheckTimer_ = 0.0f; warmthMsgCd_ = 0.0f;
     loadingTime_ = 0.0f; loadingPct_ = 0.0f;
     state_ = GameState::Loading;
     return true;
 }
 
 bool Game::saveGame() {
-    if (state_ == GameState::Title || state_ == GameState::Loading || state_ == GameState::Dead) return false;
+    bool active = state_ == GameState::Playing || state_ == GameState::Paused || state_ == GameState::Inventory ||
+                  (state_ == GameState::Settings && settingsReturn_ == GameState::Paused);
+    if (!active) return false;
     SaveData d; fillSaveData(d);
     std::string err;
     if (!writeSaveFile(savePath_, d, &err)) {
@@ -202,6 +384,12 @@ void Game::enterPlayingFromLoading() {
     autosaveTimer_ = 0;
     attackCd_ = useCd_ = interactCd_ = elanCd_ = 0;
     touchRoles_.clear();
+    updateTouchVisibility();
+    // Le biome d'apparition est connu d'office (sans message ni bonus).
+    lastBiome_ = int(world_.biomeAt(int(std::floor(pos_.x)), int(std::floor(pos_.z))));
+    discoveredBiomes_ = (lastBiome_ >= 0 && lastBiome_ < int(Biome::Count)) ? (1u << lastBiome_) : 0;
+    biomeCheckTimer_ = 0.0f;
+    nearWarmth_ = false; warmthCheckTimer_ = 0.0f; warmthMsgCd_ = 0.0f;
     updateAim();
     if (pendingHasSave_) {
         addMessage("Partie restaurée — bon retour en Aetheria.");
@@ -336,6 +524,42 @@ bool Game::nearCraftTable() const {
         if (world_.getBlock(px + dx, py + dy, pz + dz) == BLOCK_CRAFT_TABLE) return true;
     }
     return false;
+}
+
+bool Game::nearHeatSource() const {
+    // Torches, lampes de Sève et poches de braise rayonnent une chaleur vivifiante.
+    int px = int(std::floor(pos_.x)), py = int(std::floor(pos_.y)), pz = int(std::floor(pos_.z));
+    for (int dy = -2; dy <= 2; ++dy) for (int dz = -4; dz <= 4; ++dz) for (int dx = -4; dx <= 4; ++dx) {
+        if (dx * dx + dz * dz > 20) continue;
+        uint8_t b = world_.getBlock(px + dx, py + dy, pz + dz);
+        if (b == BLOCK_TORCH || b == BLOCK_LAMP || b == BLOCK_EMBER) return true;
+    }
+    return false;
+}
+
+void Game::updateTouchVisibility() {
+    if (touchMode_ == 1) touchControlsVisible_ = true;
+    else if (touchMode_ == 2) touchControlsVisible_ = false;
+    else touchControlsVisible_ = (preferTouch_ && !hardwareSeen_) || (uiClock_ - lastTouchTime_ < 8.0f);
+}
+
+void Game::updateDiscovery(float dt) {
+    biomeCheckTimer_ -= dt;
+    if (biomeCheckTimer_ > 0.0f) return;
+    biomeCheckTimer_ = 0.6f;
+    int b = int(world_.biomeAt(int(std::floor(pos_.x)), int(std::floor(pos_.z))));
+    if (b < 0 || b >= int(Biome::Count)) return;
+    if (b != lastBiome_) {
+        bool isNew = (discoveredBiomes_ & (1u << b)) == 0;
+        lastBiome_ = b;
+        if (isNew && discoveredBiomes_ != 0) {
+            discoveredBiomes_ |= (1u << b);
+            addMessage(std::string("Nouveau biome exploré : ") + biomeName(Biome(b)) + " (" + std::to_string(discoveredBiomeCount()) + "/6)", 0xFF9AE8F0u);
+            audio_.play(SND_CRAFT, 0.35f, 1.15f);
+        } else {
+            discoveredBiomes_ |= (1u << b);
+        }
+    }
 }
 
 bool Game::craftByIndex(int idx) {
@@ -728,28 +952,32 @@ void Game::updateSurvival(float dt) {
         seve_ = clampf(seve_ + 0.22f * dt, 0, 100);
         bool night = dayFactor_ < 0.36f;
         bool sheltered = world_.columnSheltered(bx, bz, int(std::floor(pos_.y)));
-        if (night && !sheltered) {
+        bool warmed = night && nearWarmth_;
+        if (night && !sheltered && !warmed) {
             Biome b = world_.biomeAt(bx, bz);
-            float rate = 2.7f;
-            if (b == Biome::Pics) rate += 3.4f;
-            else if (b == Biome::Foret) rate += 0.4f;
-            else if (b == Biome::Desert || b == Biome::Braise) rate -= 1.1f;
+            // Nuit longue mais progressive : 50 s pour atteindre l'engelure, plus dans les Pics.
+            float rate = 2.0f;
+            if (b == Biome::Pics) rate += 2.8f;
+            else if (b == Biome::Foret) rate += 0.3f;
+            else if (b == Biome::Desert || b == Biome::Braise) rate -= 0.9f;
             cold_ = clampf(cold_ + rate * dt, 0, 100);
         } else {
-            cold_ = clampf(cold_ - (sheltered ? 10.0f : 15.0f) * dt, 0, 100);
+            float warmRate = sheltered ? 10.0f : 15.0f;
+            if (warmed) warmRate = 18.0f;
+            cold_ = clampf(cold_ - warmRate * dt, 0, 100);
         }
         // avertissements progressifs
         int level = cold_ > 92.0f ? 3 : (cold_ > 68.0f ? 2 : (cold_ > 35.0f ? 1 : 0));
         if (level > coldWarn_) {
             if (level == 1) addMessage("Le froid lunaire s'installe… cherchez un abri, un feu ou un dôme d'Écho.", 0xFFB8D8F0u);
-            else if (level == 2) addMessage("Engelure proche ! Un toit ou un dôme d'Écho vous réchauffera.", 0xFF9AC8F0u);
+            else if (level == 2) addMessage("Engelure proche ! Un toit, une flamme ou un dôme d'Écho vous réchauffera.", 0xFF9AC8F0u);
             else addMessage("Froid critique ! La glace vous ronge.", 0xFF7AB0F0u);
             coldWarn_ = level;
             audio_.play(SND_DENY, 0.35f, 0.7f);
         } else if (cold_ < 12.0f) coldWarn_ = 0;
 
         if (cold_ >= 99.0f) {
-            health_ -= 2.7f * armorFactor * dt;
+            health_ -= 2.4f * armorFactor * dt;
             freezeSndCd_ -= dt;
             if (freezeSndCd_ <= 0.0f) { audio_.play(SND_FREEZE, 0.55f, 1.0f); freezeSndCd_ = 4.5f; }
         } else if (food_ > 50.0f && cold_ < 55.0f) {
@@ -866,8 +1094,26 @@ void Game::updatePlaying(float dt) {
     healFlash_ = std::max(0.0f, healFlash_ - dt * 1.6f);
     echoPulse_ = std::max(0.0f, echoPulse_ - dt * 0.75f);
     saveFlash_ = std::max(0.0f, saveFlash_ - dt);
+    warmthMsgCd_ = std::max(0.0f, warmthMsgCd_ - dt);
     if (handSwingT_ > 0.0f) { handSwingT_ += dt / 0.28f; if (handSwingT_ >= 1.0f) handSwingT_ = 0.0f; }
     if (craftMessageTimer_ > 0) --craftMessageTimer_;
+    // Chaleur des flammes (torches, lampes, braise) et découverte des biomes.
+    if (dayFactor_ < 0.42f) {
+        warmthCheckTimer_ -= dt;
+        if (warmthCheckTimer_ <= 0.0f) {
+            warmthCheckTimer_ = 0.25f;
+            bool warm = nearHeatSource();
+            if (warm && !nearWarmth_ && cold_ > 18.0f && warmthMsgCd_ <= 0.0f && !inDome_) {
+                addMessage("La chaleur d'une flamme repousse le froid lunaire.", 0xFFF0C890u);
+                warmthMsgCd_ = 30.0f;
+            }
+            nearWarmth_ = warm;
+        }
+    } else {
+        nearWarmth_ = false;
+        warmthCheckTimer_ = 0.0f;
+    }
+    updateDiscovery(dt);
 
     updateAim();
 
@@ -985,8 +1231,9 @@ void Game::updateTouchRoles(const InputFrame& in) {
             joyActive = true; joyVec = {dx, dy};
         } else if (r.type == 1) {
             if (p.delta.x != 0 || p.delta.y != 0) {
-                yaw_ -= (p.delta.x / uiScale_) * 0.0072f;
-                pitch_ -= (p.delta.y / uiScale_) * 0.0072f;
+                float sens = BASE_TOUCH_SENS * touchSens_;
+                yaw_ -= (p.delta.x / uiScale_) * sens;
+                pitch_ -= (p.delta.y / uiScale_) * sens;
                 pitch_ = clampf(pitch_, -1.55f, 1.55f);
             }
         } else if (r.type == 2) {
@@ -1031,8 +1278,9 @@ void Game::handlePlayingInput(const InputFrame& in, float dt) {
             if (const UIButton* b = hitUi(lx, ly)) { handleUiAction(b->id); uiConsumed = true; }
         }
         if (in.mouseDX != 0 || in.mouseDY != 0) {
-            yaw_ -= in.mouseDX * 0.0026f;
-            pitch_ -= in.mouseDY * 0.0026f;
+            float sens = BASE_MOUSE_SENS * mouseSens_;
+            yaw_ -= in.mouseDX * sens;
+            pitch_ -= in.mouseDY * sens;
             pitch_ = clampf(pitch_, -1.55f, 1.55f);
         }
         if (!uiConsumed && leftPressed) attackPressedEdge = true;
@@ -1138,7 +1386,14 @@ void Game::handleMenuInput(const InputFrame& in) {
         if (in.anyKeyPressed(KEY_ESCAPE) || in.anyKeyPressed(KEY_BACK) || in.anyKeyPressed(KEY_TAB) || in.anyKeyPressed(KEY_I)) closeInventory();
     } else if (state_ == GameState::Dead) {
         if (in.anyKeyPressed(KEY_ENTER) || in.anyKeyPressed(KEY_SPACE)) respawn();
-        if (in.anyKeyPressed(KEY_ESCAPE) || in.anyKeyPressed(KEY_BACK)) { state_ = GameState::Title; hasSave_ = fileExists(savePath_); touchRoles_.clear(); }
+        if (in.anyKeyPressed(KEY_ESCAPE) || in.anyKeyPressed(KEY_BACK)) { state_ = GameState::Title; hasSave_ = hasSlotSave(currentSlot_); touchRoles_.clear(); }
+    } else if (state_ == GameState::Settings) {
+        if (in.anyKeyPressed(KEY_ESCAPE) || in.anyKeyPressed(KEY_BACK)) { state_ = settingsReturn_; touchRoles_.clear(); audio_.play(SND_UI, 0.5f); }
+    } else if (state_ == GameState::Worlds) {
+        if (in.anyKeyPressed(KEY_ESCAPE) || in.anyKeyPressed(KEY_BACK)) { state_ = GameState::Title; hasSave_ = hasSlotSave(currentSlot_); touchRoles_.clear(); audio_.play(SND_UI, 0.5f); }
+    } else if (state_ == GameState::WorldSeed) {
+        if (in.anyKeyPressed(KEY_ESCAPE) || in.anyKeyPressed(KEY_BACK)) { state_ = GameState::Worlds; touchRoles_.clear(); audio_.play(SND_UI, 0.5f); }
+        if (in.anyKeyPressed(KEY_ENTER)) commitSeedEditor();
     }
 }
 
@@ -1150,7 +1405,11 @@ void Game::handleUiAction(int id) {
             startNewGame(seed ? seed : 1);
         } else if (id == BTN_CONTINUE) {
             audio_.play(SND_UI, 0.7f);
-            if (!continueGame()) hasSave_ = hasSave();
+            if (!continueGame()) hasSave_ = hasSlotSave(currentSlot_);
+        } else if (id == BTN_WORLDS) {
+            openWorlds();
+        } else if (id == BTN_SETTINGS) {
+            openSettings();
         } else if (id == BTN_QUIT) {
             quitRequested_ = true;
         }
@@ -1165,9 +1424,10 @@ void Game::handleUiAction(int id) {
         if (id == BTN_RESUME) resume();
         else if (id == BTN_SAVE) { if (saveGame()) audio_.play(SND_CRAFT, 0.6f); }
         else if (id == BTN_CREATIVE) { setCreative(!creative_); audio_.play(SND_UI, 0.7f); }
+        else if (id == BTN_SETTINGS) { openSettings(); }
         else if (id == BTN_TO_TITLE) {
             saveGame();
-            state_ = GameState::Title; hasSave_ = fileExists(savePath_); toasts_.clear(); touchRoles_.clear(); audio_.play(SND_UI, 0.6f);
+            state_ = GameState::Title; hasSave_ = hasSlotSave(currentSlot_); toasts_.clear(); touchRoles_.clear(); audio_.play(SND_UI, 0.6f);
         } else if (id == BTN_QUIT_APP) {
             saveGame(); quitRequested_ = true;
         }
@@ -1236,12 +1496,67 @@ void Game::handleUiAction(int id) {
     } else if (state_ == GameState::Dead) {
         if (id == BTN_RESPAWN) { audio_.play(SND_UI, 0.6f); respawn(); }
         else if (id == BTN_DEAD_TITLE) { gameToTitleHelper(); }
+    } else if (state_ == GameState::Settings) {
+        if (id == BTN_SET_CLOSE) {
+            state_ = settingsReturn_;
+            touchRoles_.clear();
+            audio_.play(SND_UI, 0.5f);
+        } else if (id == BTN_SET_RESET) {
+            resetSettings();
+            audio_.play(SND_UI, 0.5f);
+        } else if (id == BTN_SET_FOV_MINUS) { setFov(fov_ - 5.0f); audio_.play(SND_UI, 0.4f); }
+        else if (id == BTN_SET_FOV_PLUS) { setFov(fov_ + 5.0f); audio_.play(SND_UI, 0.4f); }
+        else if (id == BTN_SET_DIST_MINUS) { setRenderDistance(renderDist_ - 1); audio_.play(SND_UI, 0.4f); }
+        else if (id == BTN_SET_DIST_PLUS) { setRenderDistance(renderDist_ + 1); audio_.play(SND_UI, 0.4f); }
+        else if (id == BTN_SET_TOUCHSENS_MINUS) { setTouchSensitivity(touchSens_ - 0.15f); audio_.play(SND_UI, 0.4f); }
+        else if (id == BTN_SET_TOUCHSENS_PLUS) { setTouchSensitivity(touchSens_ + 0.15f); audio_.play(SND_UI, 0.4f); }
+        else if (id == BTN_SET_MOUSE_MINUS) { setMouseSensitivity(mouseSens_ - 0.15f); audio_.play(SND_UI, 0.4f); }
+        else if (id == BTN_SET_MOUSE_PLUS) { setMouseSensitivity(mouseSens_ + 0.15f); audio_.play(SND_UI, 0.4f); }
+        else if (id == BTN_SET_TOUCHMODE) { setTouchControlsMode(touchMode_ == 1 ? 0 : (touchMode_ == 0 ? 2 : 1)); audio_.play(SND_UI, 0.4f); }
+    } else if (state_ == GameState::Worlds) {
+        if (id >= BTN_WORLD_SLOT_BASE && id < BTN_WORLD_SLOT_BASE + SAVE_SLOTS) {
+            selectedWorldSlot_ = id - BTN_WORLD_SLOT_BASE + 1;
+            audio_.play(SND_UI, 0.4f);
+        } else if (id >= BTN_WORLD_PLAY_BASE && id < BTN_WORLD_PLAY_BASE + SAVE_SLOTS) {
+            int slot = id - BTN_WORLD_PLAY_BASE + 1;
+            if (hasSlotSave(slot)) { audio_.play(SND_UI, 0.7f); continueSlot(slot); }
+        } else if (id >= BTN_WORLD_NEW_BASE && id < BTN_WORLD_NEW_BASE + SAVE_SLOTS) {
+            openSeedEditor(id - BTN_WORLD_NEW_BASE + 1);
+        } else if (id >= BTN_WORLD_DEL_BASE && id < BTN_WORLD_DEL_BASE + SAVE_SLOTS) {
+            int slot = id - BTN_WORLD_DEL_BASE + 1;
+            deleteSlot(slot);
+            audio_.play(SND_UI, 0.5f);
+        } else if (id == BTN_WORLDS_CLOSE) {
+            state_ = GameState::Title;
+            hasSave_ = hasSlotSave(currentSlot_);
+            touchRoles_.clear();
+            audio_.play(SND_UI, 0.5f);
+        }
+    } else if (state_ == GameState::WorldSeed) {
+        if (id >= BTN_SEED_DIGIT_BASE && id < BTN_SEED_DIGIT_BASE + 10) {
+            seedEditorAppend(id - BTN_SEED_DIGIT_BASE);
+            audio_.play(SND_UI, 0.35f, 0.95f + 0.04f * float(id - BTN_SEED_DIGIT_BASE));
+        } else if (id == BTN_SEED_CLEAR) {
+            seedEditValue_ = 0; seedEditText_.clear();
+            audio_.play(SND_UI, 0.45f);
+        } else if (id == BTN_SEED_RANDOM) {
+            uint32_t seed = uint32_t(hash32(uint32_t(uiClock_ * 1000.0f) ^ uint32_t(std::chrono::steady_clock::now().time_since_epoch().count()) ^ 0xBADC0DEu) & 0x7fffffffu);
+            if (seed == 0) seed = 1;
+            seedEditValue_ = seed; seedEditText_ = std::to_string(seed);
+            audio_.play(SND_UI, 0.55f, 1.05f);
+        } else if (id == BTN_SEED_OK) {
+            commitSeedEditor();
+        } else if (id == BTN_SEED_BACK) {
+            state_ = GameState::Worlds;
+            touchRoles_.clear();
+            audio_.play(SND_UI, 0.5f);
+        }
     }
 }
 
 void Game::gameToTitleHelper() {
     state_ = GameState::Title;
-    hasSave_ = fileExists(savePath_);
+    hasSave_ = hasSlotSave(currentSlot_);
     toasts_.clear(); touchRoles_.clear();
 }
 
@@ -1254,7 +1569,7 @@ void Game::handleInput(const InputFrame& in, float dt) {
 void Game::update(float dt) {
     if (state_ == GameState::Loading) updateLoading(dt);
     else if (state_ == GameState::Playing) updatePlaying(dt);
-    touchControlsVisible_ = (preferTouch_ && !hardwareSeen_) || (uiClock_ - lastTouchTime_ < 8.0f);
+    updateTouchVisibility();
 }
 
 void Game::frame(const InputFrame& in, float dt) {
@@ -1267,7 +1582,7 @@ void Game::frame(const InputFrame& in, float dt) {
 
     // 1. contexte visuel (boutons tactiles & cibles) avant les entrées
     if (state_ == GameState::Playing) updateAim();
-    touchControlsVisible_ = (preferTouch_ && !hardwareSeen_) || (uiClock_ - lastTouchTime_ < 8.0f);
+    updateTouchVisibility();
     computeTouchButtons();
     buildUiButtons();
 
@@ -1290,13 +1605,15 @@ void Game::buildUiButtons() {
     const float W = uiW_, H = uiH_;
     auto rnd = [](float v) { return std::round(v); };
     if (state_ == GameState::Title) {
-        const float bw = 320, bh = 44, x = rnd(W * 0.5f - bw * 0.5f);
-        addButton(BTN_NEW, x, 300, bw, bh, "Nouvelle partie", 0, ICON_STAR, true, true, "Forger un nouveau monde");
-        addButton(BTN_CONTINUE, x, 352, bw, bh, "Continuer", 0, ICON_BOOK, hasSave_, false, hasSave_ ? "Reprendre la dernière sauvegarde" : "Aucune sauvegarde pour l'instant");
-        addButton(BTN_QUIT, x, 404, bw, bh, "Quitter", 0, ICON_CROSS, true, false, "");
+        const float bw = 360, bh = 44, x = rnd(W * 0.5f - bw * 0.5f), y0 = 232, gap = 5;
+        addButton(BTN_NEW, x, y0, bw, bh, "Nouvelle partie", 0, ICON_STAR, true, true, "Forger un nouveau monde");
+        addButton(BTN_CONTINUE, x, y0 + (bh + gap), bw, bh, "Continuer", 0, ICON_BOOK, hasSave_, false, hasSave_ ? "Reprendre la dernière sauvegarde" : "Aucune sauvegarde pour l'instant");
+        addButton(BTN_WORLDS, x, y0 + (bh + gap) * 2, bw, bh, "Mes mondes", 0, ICON_EYE, true, false, "Sauvegardes, graines et nouveaux mondes");
+        addButton(BTN_SETTINGS, x, y0 + (bh + gap) * 3, bw, bh, "Paramètres", 0, ICON_GEAR, true, false, "Champ de vision, rendu, sensibilités, tactile");
+        addButton(BTN_QUIT, x, y0 + (bh + gap) * 4, bw, bh, "Quitter", 0, ICON_CROSS, true, false, "");
     } else if (state_ == GameState::Playing) {
-        addButton(BTN_BAG, W - 86, 26, 34, 34, "", 3, ICON_SACK, true, false, "");
-        addButton(BTN_PAUSE, W - 44, 26, 34, 34, "", 3, ICON_PAUSE, true, false, "");
+        addButton(BTN_BAG, W - 90, 24, 38, 38, "", 3, ICON_SACK, true, false, "");
+        addButton(BTN_PAUSE, W - 46, 24, 38, 38, "", 3, ICON_PAUSE, true, false, "");
         const float total = 9 * 44 + 8 * 3;
         float hx = rnd(W * 0.5f - total * 0.5f), hy = H - 56;
         for (int i = 0; i < 9; ++i) {
@@ -1305,30 +1622,32 @@ void Game::buildUiButtons() {
             addSlot(BTN_HOTBAR_BASE + i, hx + i * 47, hy, 42, icon, cnt, inv_.selected == i, true);
         }
     } else if (state_ == GameState::Paused) {
-        const float pw = 380, ph = 388, px = rnd(W * 0.5f - pw * 0.5f), py = rnd(H * 0.5f - ph * 0.5f);
-        float by = py + 96;
-        addButton(BTN_RESUME, px + 38, by, pw - 76, 42, "Reprendre", 0, ICON_HAND, true, true, "");
-        addButton(BTN_SAVE, px + 38, by + 52, pw - 76, 42, "Sauvegarder", 0, ICON_BOOK, true, false, "");
-        addButton(BTN_CREATIVE, px + 38, by + 104, pw - 76, 42, creative_ ? "Mode créatif : ACTIVÉ" : "Mode créatif : désactivé", 0, ICON_STAR, true, false, "");
-        addButton(BTN_TO_TITLE, px + 38, by + 156, pw - 76, 42, "Sauvegarder et revenir au menu", 0, ICON_ARROW, true, false, "");
-        addButton(BTN_QUIT_APP, px + 38, by + 208, pw - 76, 42, "Quitter le jeu", 0, ICON_CROSS, true, false, "");
+        const float pw = 400, ph = 430, px = rnd(W * 0.5f - pw * 0.5f), py = rnd(H * 0.5f - ph * 0.5f);
+        const float bw = pw - 72, bx = px + 36, bh = 40, gap = 5;
+        float by = py + 100;
+        addButton(BTN_RESUME, bx, by, bw, bh, "Reprendre", 0, ICON_HAND, true, true, "");
+        addButton(BTN_SAVE, bx, by + (bh + gap), bw, bh, "Sauvegarder", 0, ICON_BOOK, true, false, "");
+        addButton(BTN_CREATIVE, bx, by + (bh + gap) * 2, bw, bh, creative_ ? "Mode créatif : ACTIVÉ" : "Mode créatif : désactivé", 0, ICON_STAR, true, false, "");
+        addButton(BTN_SETTINGS, bx, by + (bh + gap) * 3, bw, bh, "Paramètres", 0, ICON_GEAR, true, false, "");
+        addButton(BTN_TO_TITLE, bx, by + (bh + gap) * 4, bw, bh, "Menu principal", 0, ICON_ARROW, true, false, "");
+        addButton(BTN_QUIT_APP, bx, by + (bh + gap) * 5, bw, bh, "Quitter le jeu", 0, ICON_CROSS, true, false, "");
     } else if (state_ == GameState::Inventory) {
-        const float pw = std::min(W - 48.0f, 900.0f), ph = 426;
-        const float px = rnd(W * 0.5f - pw * 0.5f), py = rnd((H - ph) * 0.5f + 8);
+        const float pw = std::min(W - 32.0f, 920.0f), ph = 436;
+        const float px = rnd(W * 0.5f - pw * 0.5f), py = rnd((H - ph) * 0.5f + 6);
         // Onglets
-        const float tabW = 128, tabH = 40, tabY = py - 44, tabX0 = px + 18;
+        const float tabW = 134, tabH = 38, tabY = py - 42, tabX0 = px + 18;
         addButton(BTN_TAB_BASE + int(InvTab::Bag), tabX0, tabY, tabW, tabH, "Sac", 2, ICON_SACK, true, false);
-        addButton(BTN_TAB_BASE + int(InvTab::Craft), tabX0 + tabW + 6, tabY, tabW, tabH, "Artisanat", 2, ICON_BOOK, true, false);
+        addButton(BTN_TAB_BASE + int(InvTab::Craft), tabX0 + (tabW + 6), tabY, tabW, tabH, "Artisanat", 2, ICON_BOOK, true, false);
         addButton(BTN_TAB_BASE + int(InvTab::Echo), tabX0 + (tabW + 6) * 2, tabY, tabW, tabH, "Écho", 2, ICON_EYE, true, false);
         if (creative_) addButton(BTN_TAB_BASE + int(InvTab::Creative), tabX0 + (tabW + 6) * 3, tabY, tabW, tabH, "Créatif", 2, ICON_STAR, true, false);
         for (auto& b : uiButtons_) if (b.id >= BTN_TAB_BASE && b.id <= BTN_TAB_BASE + 3) b.selected = (b.id - BTN_TAB_BASE == int(invTab_));
-        addButton(BTN_CLOSE_INV, px + pw - 54, py + 10, 36, 36, "", 3, ICON_CROSS, true, false);
+        addButton(BTN_CLOSE_INV, px + pw - 52, py + 10, 38, 38, "", 3, ICON_CROSS, true, false);
         if (invTab_ == InvTab::Bag) {
             const float cell = 42, gap = 3;
-            float gx = px + 30, gy = py + 72;
+            float gx = px + 30, gy = py + 76;
             for (int i = 0; i < Inventory::SLOTS; ++i) {
                 int col = i % 9, row = i / 9;
-                float x = gx + col * (cell + gap), y = gy + row * (cell + gap) + (row >= 3 ? 16 : 0);
+                float x = gx + col * (cell + gap), y = gy + row * (cell + gap) + (row >= 3 ? 24 : 0);
                 int icon = -1, cnt = 0;
                 if (!inv_.slots[i].empty()) {
                     uint16_t id = inv_.slots[i].id;
@@ -1342,7 +1661,7 @@ void Game::buildUiButtons() {
             }
         } else if (invTab_ == InvTab::Craft) {
             const Recipe* rs = recipes();
-            int vis = 0, shown = 0; float listX = px + 24, rowY = py + 64, rowW = pw * 0.50f, rowH = 37;
+            int vis = 0, shown = 0; float listX = px + 24, rowY = py + 68, rowW = pw * 0.50f, rowH = 37;
             for (int i = 0; i < recipeCount(); ++i) {
                 if (!recipeVisible(rs[i], tiers_)) continue;
                 int page = vis / 8;
@@ -1364,11 +1683,11 @@ void Game::buildUiButtons() {
             }
             int pages = std::max(1, (vis + 7) / 8);
             if (pages > 1) {
-                addButton(BTN_PAGE_PREV, px + 24 + rowW - 76, py + 12, 30, 26, "<", 3, -1, true, false);
-                addButton(BTN_PAGE_NEXT, px + 24 + rowW - 40, py + 12, 30, 26, ">", 3, -1, true, false);
+                addButton(BTN_PAGE_PREV, px + 24 + rowW - 78, py + 12, 32, 28, "<", 3, -1, true, false);
+                addButton(BTN_PAGE_NEXT, px + 24 + rowW - 42, py + 12, 32, 28, ">", 3, -1, true, false);
             }
             // bouton Fabriquer
-            addButton(BTN_CRAFT, px + pw * 0.56f + 10, py + ph - 62, 180, 42, "Fabriquer", 0, ICON_STAR, true, true);
+            addButton(BTN_CRAFT, px + pw * 0.56f + 10, py + ph - 64, 190, 44, "Fabriquer", 0, ICON_STAR, true, true);
         } else if (invTab_ == InvTab::Creative) {
             // Palette : tous les objets (1..ITEM_COUNT-1), 2 rangées adaptées à la largeur
             const int rows = 2, cellSz = 40, cellGap = 3;
@@ -1378,7 +1697,7 @@ void Game::buildUiButtons() {
             int pages = (total + perPage - 1) / perPage;
             if (palettePage_ >= pages) palettePage_ = 0;
             if (palettePage_ < 0) palettePage_ = pages - 1;
-            float gx = px + 30, gy = py + 76, cell = float(cellSz), gap = float(cellGap);
+            float gx = px + 30, gy = py + 78, cell = float(cellSz), gap = float(cellGap);
             for (int k = 0; k < perPage; ++k) {
                 int idx = palettePage_ * perPage + k;
                 if (idx >= total) break;
@@ -1391,14 +1710,63 @@ void Game::buildUiButtons() {
                 uiButtons_.push_back(b);
             }
             if (pages > 1) {
-                addButton(BTN_PAGE_PREV, px + 30, py + ph - 48, 32, 30, "<", 3, -1, true, false);
-                addButton(BTN_PAGE_NEXT, px + 74, py + ph - 48, 32, 30, ">", 3, -1, true, false);
+                addButton(BTN_PAGE_PREV, px + 30, py + ph - 50, 34, 32, "<", 3, -1, true, false);
+                addButton(BTN_PAGE_NEXT, px + 76, py + ph - 50, 34, 32, ">", 3, -1, true, false);
             }
         }
     } else if (state_ == GameState::Dead) {
-        const float pw = 400, ph = 280, px = rnd(W * 0.5f - pw * 0.5f), py = rnd(H * 0.5f - ph * 0.5f);
-        addButton(BTN_RESPAWN, px + 40, py + 168, pw - 80, 42, "Réapparaître", 0, ICON_HEART, true, true, "");
-        addButton(BTN_DEAD_TITLE, px + 40, py + 218, pw - 80, 38, "Menu principal", 0, ICON_ARROW, true, false, "");
+        const float pw = 430, ph = 300, px = rnd(W * 0.5f - pw * 0.5f), py = rnd(H * 0.5f - ph * 0.5f);
+        addButton(BTN_RESPAWN, px + 46, py + 176, pw - 92, 44, "Réapparaître", 0, ICON_HEART, true, true, "");
+        addButton(BTN_DEAD_TITLE, px + 46, py + 228, pw - 92, 40, "Menu principal", 0, ICON_ARROW, true, false, "");
+    } else if (state_ == GameState::Settings) {
+        const float pw = std::min(W - 32.0f, 680.0f), ph = 452, px = rnd(W * 0.5f - pw * 0.5f), py = rnd(H * 0.5f - ph * 0.5f);
+        const float rowH = 52, y0 = py + 84;
+        const float btnX = px + pw - 196, btnM = btnX, btnP = px + pw - 86;
+        for (int r = 0; r < 4; ++r) {
+            float ry = y0 + r * rowH + 8;
+            addButton(BTN_SET_FOV_MINUS + r * 2, btnM, ry, 42, 36, "-", 3, -1, true, false);
+            addButton(BTN_SET_FOV_MINUS + r * 2 + 1, btnP, ry, 42, 36, "+", 3, -1, true, false);
+        }
+        // La 5e ligne (contrôles tactiles) utilise un bouton « Changer » à la place de -/+.
+        addButton(BTN_SET_TOUCHMODE, px + pw - 196, y0 + 4 * rowH + 8, 152, 36, "Changer", 3, -1, true, false);
+        addButton(BTN_SET_CLOSE, px + pw - 218, py + ph - 52, 190, 40, "Retour", 0, ICON_ARROW, true, true, "");
+        addButton(BTN_SET_RESET, px + 28, py + ph - 52, 210, 40, "Réinitialiser", 0, ICON_GEAR, true, false, "");
+    } else if (state_ == GameState::Worlds) {
+        const float pw = std::min(W - 32.0f, 900.0f), ph = 478, px = rnd(W * 0.5f - pw * 0.5f), py = rnd(H * 0.5f - ph * 0.5f);
+        addButton(BTN_WORLDS_CLOSE, px + pw - 52, py + 12, 38, 38, "", 3, ICON_CROSS, true, false);
+        const float rowX = px + 22, rowW = pw - 44, rowH = 76, y0 = py + 72, gap = 6;
+        const float actW = 68, actH = 32, actGap = 5;
+        const float actTotal = actW * 3 + actGap * 2;
+        const float cardW = rowW - actTotal - 10;
+        for (int i = 0; i < SAVE_SLOTS; ++i) {
+            int slot = i + 1;
+            float ry = y0 + i * (rowH + gap);
+            bool has = worldInfos_[i].exists;
+            bool readable = has && worldInfos_[i].readable;
+            // Carte (dessin personnalisé dans renderWorlds, style 99 = non dessiné par drawButton)
+            UIButton card; card.id = BTN_WORLD_SLOT_BASE + i; card.style = 99; card.r = {rowX, ry, cardW, rowH};
+            card.enabled = true; card.selected = (selectedWorldSlot_ == slot); card.accent = (currentSlot_ == slot);
+            uiButtons_.push_back(card);
+            float ax = rowX + cardW + 10;
+            addButton(BTN_WORLD_PLAY_BASE + i, ax, ry + 22, actW, actH, "Jouer", 3, -1, readable, false);
+            addButton(BTN_WORLD_NEW_BASE + i, ax + (actW + actGap), ry + 22, actW, actH, "Nouveau", 3, -1, true, false);
+            addButton(BTN_WORLD_DEL_BASE + i, ax + (actW + actGap) * 2, ry + 22, actW, actH, "Suppr.", 3, -1, has, false);
+        }
+    } else if (state_ == GameState::WorldSeed) {
+        const float pw = 560, ph = 452, px = rnd(W * 0.5f - pw * 0.5f), py = rnd(H * 0.5f - ph * 0.5f);
+        const float kw = 62, kh = 42, kg = 6;
+        const float x0 = rnd(px + pw * 0.5f - (kw * 4 + kg * 3) * 0.5f);
+        const float y0 = py + 156;
+        const int keys[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 0, BTN_SEED_CLEAR, BTN_SEED_RANDOM};
+        for (int k = 0; k < 12; ++k) {
+            int col = k % 4, row = k / 4;
+            int id = keys[k];
+            bool digit = id >= 0 && id <= 9;
+            std::string label = digit ? std::to_string(id) : (id == BTN_SEED_CLEAR ? "Effacer" : "Hasard");
+            addButton(digit ? BTN_SEED_DIGIT_BASE + id : id, x0 + col * (kw + kg), y0 + row * (kh + kg), kw, kh, label, 3, -1, true, !digit);
+        }
+        addButton(BTN_SEED_OK, rnd(px + pw * 0.5f - 165), py + 312, 330, 46, "Forger ce monde", 0, ICON_STAR, true, true, "");
+        addButton(BTN_SEED_BACK, rnd(px + pw * 0.5f - 95), py + 370, 190, 38, "Retour", 0, ICON_ARROW, true, false, "");
     }
 }
 
@@ -1416,7 +1784,7 @@ void Game::computeTouchButtons() {
     touchButtons_.clear();
     if (state_ != GameState::Playing) return;
     const float W = uiW_, H = uiH_;
-    TouchButton c1{TB_ATTACK, W - 70, H - 78, 35, ICON_PICK, "Casser", true, false, 0};
+    TouchButton c1{TB_ATTACK, W - 76, H - 92, 39, ICON_PICK, "Casser", true, false, 0};
     // icône contextuelle : arme si entité visée
     if (hitEntityValid_) { c1.icon = ICON_SWORD; c1.label = "Attaquer"; c1.color = 0xFFFF8A70u; }
     else if (hit_.hit && hit_.blockId != BLOCK_AIR) c1.icon = ICON_PICK;
@@ -1424,7 +1792,7 @@ void Game::computeTouchButtons() {
     touchButtons_.push_back(c1);
 
 
-    TouchButton c2{TB_USE, W - 148, H - 122, 27, ICON_HAND, "Poser", true, false, 0};
+    TouchButton c2{TB_USE, W - 164, H - 156, 30, ICON_HAND, "Poser", true, false, 0};
     if (!inv_.held().empty()) {
         const ItemDef& def = itemDef(inv_.held().id);
         if (def.placeBlock != 0) { c2.icon = int(def.icon); c2.label = "Poser"; }
@@ -1433,16 +1801,18 @@ void Game::computeTouchButtons() {
     } else { c2.enabled = false; c2.label = "Main"; }
     touchButtons_.push_back(c2);
 
-    TouchButton c3{TB_JUMP, W - 64, H - 162, 27, ICON_ARROW, creative_ ? "Monter" : "Sauter", true, false, 0};
+    TouchButton c3{TB_JUMP, W - 64, H - 184, 29, ICON_ARROW, creative_ ? "Monter" : "Sauter", true, false, 0};
     touchButtons_.push_back(c3);
     if (creative_) {
-        TouchButton c4{TB_DESCEND, W - 116, H - 44, 20, ICON_ARROW, "Bas", true, false, 0};
+        TouchButton c4{TB_DESCEND, W - 134, H - 40, 21, ICON_ARROW, "Bas", true, false, 0};
         touchButtons_.push_back(c4);
     }
     if (echoAction_ == EchoAction::WeaveReady || echoAction_ == EchoAction::SurgeReady) {
-        TouchButton c5{TB_INTERACT, W - 214, H - 86, 26, ICON_ELAN, echoAction_ == EchoAction::WeaveReady ? "Tisser" : "Élan", true, false, 0xFF7AE8F2u};
+        TouchButton c5{TB_INTERACT, W - 236, H - 112, 29, ICON_ELAN, echoAction_ == EchoAction::WeaveReady ? "Tisser" : "Élan", true, false, 0xFF7AE8F2u};
         touchButtons_.push_back(c5);
     }
+    // Les contrôles tactiles doivent rester visibles même quand un clavier/souris a déjà été vu
+    // (mode « Toujours » par défaut) ; le mode Auto masque après 8 s sans toucher.
 }
 
 } // namespace aetheria

@@ -1,14 +1,14 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # Construction complète et reproductible de l'APK AETHERIA — sans Gradle ni Android Studio.
 # Usage : scripts/build_apk.sh [versionName] [versionCode]
-#   ex. : scripts/build_apk.sh 0.5.0 5   -> releases/Aetheria-v0.5.0.apk
+#   ex. : scripts/build_apk.sh 0.6.0 6   -> releases/Aetheria-v0.6.0.apk
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-VERSION="${1:-0.5.0}"
-VERSION_CODE="${2:-5}"
+VERSION="${1:-0.6.0}"
+VERSION_CODE="${2:-6}"
 PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
 AJAR="$ROOT/.toolchain/android-sdk/platforms/android-35/android.jar"
 OUT="$ROOT/build/apk"

@@ -98,6 +98,7 @@ public:
     bool isChunkGenerated(int cx, int cz) const;
     bool isBlockLoaded(int x, int z) const;
     uint8_t getBlock(int x, int y, int z) const;
+    bool surfaceCaveOpening(int wx, int wz) const; // entrée de grotte débouchant en surface (repérage)
     uint8_t getSky(int x, int y, int z) const;
     uint8_t getBlk(int x, int y, int z) const;
     bool setBlock(int x, int y, int z, uint8_t id, bool record = true);

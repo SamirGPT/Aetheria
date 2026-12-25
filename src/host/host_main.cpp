@@ -239,6 +239,9 @@ struct Harness {
     void touchDown(float lx, float ly) { in.injectTap(lx * scale, ly * scale); }
     void touchMove(float lx, float ly) { in.injectMove(lx * scale, ly * scale); }
     void touchUp(float lx, float ly) { in.injectRelease(lx * scale, ly * scale); }
+    void touchDownId(int id, float lx, float ly) { in.injectTap(lx * scale, ly * scale, id); }
+    void touchMoveId(int id, float lx, float ly) { in.injectMove(lx * scale, ly * scale, id); }
+    void touchUpId(int id, float lx, float ly) { in.injectRelease(lx * scale, ly * scale, id); }
     bool tapLogical(float lx, float ly, int settle = 1) {
         touchDown(lx, ly); step(1);
         touchUp(lx, ly); step(settle);
@@ -414,6 +417,21 @@ static void testLogic(const std::string& tmpDir) {
             if (n < 2) ++missingGlyphs; // '•' et '’' sont de très petits signes
         }
         CHECK(missingGlyphs == 0, fmt("glyphes ASCII, accents français et symboles présents dans la police (%d manquants sur %zu)", missingGlyphs, sampleCount));
+        // v0.6.0 : police bitmap grasse, vraies minuscules et accents distincts
+        auto glyphHash = [&](uint32_t cp) {
+            int cell = fontGlyphIndex(cp);
+            int cx = (cell % 16) * 8, cy = (cell / 16) * 10;
+            uint64_t h = 1469598103934665603ull;
+            for (int y = 0; y < 10; ++y) for (int x = 0; x < 8; ++x) {
+                h ^= uint64_t(font.rgba[((cy + y) * font.w + cx + x) * 4 + 3] > 0 ? 1 : 0);
+                h *= 1099511628211ull;
+            }
+            return h;
+        };
+        CHECK(glyphHash('A') != glyphHash('a') && glyphHash('E') != glyphHash('e') && glyphHash('R') != glyphHash('r'),
+              "police lisible : capitales et minuscules ont des glyphes distincts");
+        CHECK(glyphHash(0x00E9) != glyphHash('e') && glyphHash(0x00C9) != glyphHash('E') && glyphHash(0x00E7) != glyphHash('c'),
+              "police : accents aigu et cédille distincts des lettres nues");
     }
 
     // --- monde : déterminisme, biomes, éditions
@@ -449,6 +467,84 @@ static void testLogic(const std::string& tmpDir) {
     // raycast DDA
     RaycastHit rh = w5.raycast({5.5f, float(soilY + 6.5f), 5.5f}, {0, -1, 0}, 20.0f);
     CHECK(rh.hit && rh.block.x == 5 && rh.block.z == 5 && rh.block.y == soilY + 1 && rh.ny == 1, fmt("raycast DDA : touche le bloc édité (y=%d, n=(%d,%d,%d))", rh.block.y, rh.nx, rh.ny, rh.nz));
+
+    // --- v0.6.0 : sources d'entrée Android, identifiants de pointeurs stables, journée, montagnes
+    CHECK(motionSourceIsMouse(SRC_MOUSE) && !motionSourceIsMouse(SRC_TOUCHSCREEN) && !motionSourceIsMouse(SRC_STYLUS) && !motionSourceIsMouse(SRC_GAMEPAD),
+          "sources Android : la souris n'absorbe plus le tactile, le stylet ni la manette");
+    CHECK(motionSourceIsGamepad(SRC_GAMEPAD) && motionSourceIsGamepad(SRC_JOYSTICK) && !motionSourceIsGamepad(SRC_TOUCHSCREEN) && !motionSourceIsGamepad(SRC_MOUSE),
+          "sources Android : manette et manche reconnues, tactile et souris exclus");
+    CHECK(DAY_LENGTH >= 900.0f, fmt("journée allongée : %.0f s pour explorer jour, crépuscule et nuit", DAY_LENGTH));
+    {
+        Input in;
+        in.injectTap(100, 100, 3);
+        InputFrame f = in.poll(0.016f);
+        bool found = false; for (auto& p : f.ptrs) if (p.touch && p.id == 3 && p.down && std::fabs(p.pos.x - 100) < 0.01f) found = true;
+        CHECK(found, "entrée : pointeur tactile id 3 conservé");
+        in.injectMove(130, 100, 3);
+        f = in.poll(0.016f);
+        float dx3 = 0; bool down3 = false;
+        for (auto& p : f.ptrs) if (p.touch && p.id == 3) { down3 = p.down; dx3 = p.delta.x; }
+        CHECK(down3 && std::fabs(dx3 - 30.0f) < 0.01f, fmt("entrée : glissement id 3, delta %.1f px", dx3));
+        in.injectTap(600, 200, 7);
+        f = in.poll(0.016f);
+        in.injectRelease(130, 100, 3);
+        f = in.poll(0.016f);
+        bool has7 = false, has3Down = false;
+        for (auto& p : f.ptrs) { if (p.touch && p.id == 7 && p.down) has7 = true; if (p.touch && p.id == 3 && p.down) has3Down = true; }
+        CHECK(has7 && !has3Down, "entrée : lever du doigt 3 laisse le doigt 7 actif (pas de réindexation)");
+        in.injectMove(640, 210, 7);
+        f = in.poll(0.016f);
+        bool moved7 = false; for (auto& p : f.ptrs) if (p.touch && p.id == 7 && p.down && std::fabs(p.delta.x - 40.0f) < 0.01f) moved7 = true;
+        CHECK(moved7, "entrée : doigt 7 poursuit son mouvement sans saut de position");
+        in.injectRelease(640, 210, 7);
+        f = in.poll(0.016f);
+        bool anyDown = false; for (auto& p : f.ptrs) if (p.touch) anyDown = true;
+        CHECK(!anyDown, "entrée : tous les doigts relâchés");
+    }
+    {
+        int peaks = 0, maxH = 0;
+        for (int s = 1; s <= 12; ++s) {
+            World mw(uint32_t(s * 7919));
+            for (int x = -600; x <= 600; x += 25) for (int z = -600; z <= 600; z += 25) {
+                int h = mw.terrainAt(x, z).height;
+                maxH = std::max(maxH, h);
+                if (h >= 64) ++peaks;
+            }
+        }
+        CHECKF(peaks >= 80 && maxH >= 74, "reliefs montagneux : %d sommets >= 64 blocs, altitude max %d", peaks, maxH);
+        World mw(12345);
+        Vec3 sp = mw.findSpawn();
+        int nearPeak = 0;
+        for (int a = 0; a < 16; ++a) {
+            float ang = float(a) * 2.0f * PI / 16.0f;
+            for (int r : {48, 72, 96}) nearPeak = std::max(nearPeak, mw.terrainAt(int(std::floor(sp.x + std::cos(ang) * r)), int(std::floor(sp.z + std::sin(ang) * r))).height);
+        }
+        CHECKF(nearPeak >= 62, "apparition face aux montagnes (sommet voisin à %d blocs, joueur y=%.0f)", nearPeak, sp.y);
+        int rough = 0;
+        int h0 = mw.terrainAt(int(std::floor(sp.x)), int(std::floor(sp.z))).height;
+        for (int dx : {-4, 4}) for (int dz : {-4, 4}) rough = std::max(rough, std::abs(mw.terrainAt(int(std::floor(sp.x)) + dx, int(std::floor(sp.z)) + dz).height - h0));
+        CHECKF(rough <= 8, "vallon d'apparition plat (dénivelé voisin %d)", rough);
+    }
+    {
+        int openings = 0, scanned = 0, checked = 0, carved = 0;
+        for (int s = 1; s <= 6 && openings < 4; ++s) {
+            World wc(uint32_t(s * 7919));
+            for (int x = -240; x <= 240 && openings < 4; x += 8) for (int z = -240; z <= 240 && openings < 4; z += 8) {
+                ++scanned;
+                if (!wc.surfaceCaveOpening(x, z)) continue;
+                ++openings;
+                if (openings <= 3) {
+                    wc.forceGenerate(floorDiv(x, CHUNK_W), floorDiv(z, CHUNK_W));
+                    TerrainColumn tc = wc.terrainAt(x, z);
+                    bool topOpen = false;
+                    for (int y = tc.height - 2; y <= tc.height; ++y) if (wc.getBlock(x, y, z) == BLOCK_AIR) topOpen = true;
+                    ++checked; if (topOpen) ++carved;
+                }
+            }
+        }
+        CHECKF(openings >= 3, "grottes : %d entrées repérées en surface sur %d colonnes", openings, scanned);
+        CHECKF(checked > 0 && carved == checked, "grottes : les entrées repérées débouchent réellement en surface (%d/%d)", carved, checked);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1275,6 +1371,32 @@ static void testE2E(const std::string& saveDir) {
             if (k == 1) CHECKF(false, "saut tactile : altitude %.2f -> %.2f", y0, yMax);
         }
     }
+    // multi-touch simultané : joystick (id 0) + regard (id 1), puis lever du joystick
+    {
+        putOnGround(echoSpot.x, echoSpot.z, echoSpot.gy + 2);
+        game.setLook(0.0f, 0.0f);
+        h.step(12, 0.033f);
+        float jx = 86.0f, jy = game.uiHeight() - 96.0f;
+        Vec3 p0 = game.playerPos(); float yaw0 = game.playerYaw();
+        h.touchDownId(0, jx, jy); h.step(1, 0.033f);
+        h.touchDownId(1, 600, 200); h.step(1, 0.033f);
+        h.touchMoveId(0, jx + 40.0f, jy); h.touchMoveId(1, 660, 200); h.step(2, 0.033f);
+        for (int i = 0; i < 4; ++i) {
+            h.touchMoveId(1, 700, 200); h.touchMoveId(0, jx + 40.0f, jy); h.step(1, 0.033f);
+            h.touchMoveId(1, 660, 200); h.touchMoveId(0, jx + 40.0f, jy); h.step(1, 0.033f);
+        }
+        Vec3 p1 = game.playerPos(); float yaw1 = game.playerYaw();
+        h.touchUpId(0, jx + 40.0f, jy); h.step(1, 0.033f);
+        // le doigt 1 reste posé et continue de faire tourner la caméra sans à-coup
+        float yawAfterLift = game.playerYaw();
+        h.touchMoveId(1, 700, 200); h.step(1, 0.033f);
+        float yaw2 = game.playerYaw();
+        h.touchUpId(1, 700, 200); h.step(2, 0.033f);
+        CHECKF(distXZ(p0, p1) > 0.7f, "multi-touch : déplacement au joystick pendant le regard (%.2f blocs)", distXZ(p0, p1));
+        CHECKF(std::fabs(yaw1 - yaw0) > 0.3f, "multi-touch : rotation au doigt droit simultanée (%.3f rad)", yaw1 - yaw0);
+        CHECKF(std::fabs(yaw2 - yawAfterLift) > 0.1f, "multi-touch : le regard continue après le lever du joystick (%.3f rad)", yaw2 - yawAfterLift);
+        game.setLook(game.playerYaw(), 0.0f);
+    }
     // pause via bouton HUD tactile
     {
         CHECK(h.tapButton(BTN_PAUSE), "bouton Pause tactile");
@@ -1282,6 +1404,216 @@ static void testE2E(const std::string& saveDir) {
         h.step(1);
         CHECK(h.tapButton(BTN_RESUME), "bouton Reprendre tactile");
         CHECK(game.state() == GameState::Playing, "reprise via bouton tactile");
+    }
+
+    // ---------------------------------------------------------------- v0.6.0 : paramètres, multi-mondes, graines
+    section("v0.6.0 : contrôles visibles, paramètres, jour/nuit et multi-mondes");
+    game.setTouchPreferred(false);
+    h.step(2);
+    CHECK(game.touchControlsVisible(), "mode « Toujours » : contrôles tactiles visibles même après souris/clavier");
+    game.setTouchControlsMode(2); h.step(1);
+    CHECK(!game.touchControlsVisible(), "mode « Masqué » : contrôles tactiles retirés");
+    game.setTouchControlsMode(1); h.step(1);
+    CHECK(game.touchControlsVisible(), "mode « Toujours » : contrôles tactiles rétablis");
+    // chaleur des flammes : une torche proche protège du froid lunaire
+    if (coldSpot.ok) {
+        putOnGround(coldSpot.x, coldSpot.z, coldSpot.gy);
+        h.step(4, 0.033f);
+        game.setTimeOfDay(0.0f); game.setHealth(90.0f); game.setFood(82.0f); game.setCold(40.0f);
+        CHECK(w.setBlock(coldSpot.x, coldSpot.gy + 1, coldSpot.z + 1, BLOCK_TORCH, true), "torche posée près du joueur pour la nuit");
+        h.step(32, 0.05f);
+        CHECKF(game.cold() < 39.0f, "chaleur d'une torche : le froid recule (40 -> %.1f)", game.cold());
+        CHECK(w.setBlock(coldSpot.x, coldSpot.gy + 1, coldSpot.z + 1, BLOCK_AIR, true), "torche retirée");
+        game.setCold(40.0f);
+        h.step(50, 0.05f);
+        CHECKF(game.cold() > 40.8f, "sans flamme, le froid lunaire remonte (40 -> %.1f)", game.cold());
+        putOnGround(echoSpot.x, echoSpot.z, echoSpot.gy);
+        h.step(4, 0.033f);
+        game.setTimeOfDay(0.30f); game.setHealth(100.0f); game.setFood(95.0f); game.setCold(0.0f);
+    }
+    CHECK(game.discoveredBiomeCount() >= 1, fmt("suivi des biomes explorés : %d/6", game.discoveredBiomeCount()));
+    // journée allongée : 5 s réelles ne font avancer le cycle que de 5/900
+    game.setTimeOfDay(0.30f);
+    float t0 = game.timeOfDay();
+    h.step(100, 0.05f);
+    float dayDelta = game.timeOfDay() - t0;
+    CHECKF(std::fabs(dayDelta - 5.0f / DAY_LENGTH) < 0.0012f, "journée de %.0f s : 5 s réelles = %.4f du cycle", DAY_LENGTH, dayDelta);
+    CHECKF(game.dayFactor() > 0.9f, "le jour reste largement installé après 5 s (dayFactor %.2f)", game.dayFactor());
+    // ouvrir les paramètres depuis la pause et les manipuler par l'interface
+    CHECK(h.tapButton(BTN_PAUSE), "pause pour ouvrir les paramètres"); h.step(2);
+    CHECK(h.tapButton(BTN_SETTINGS), "bouton Paramètres de la pause"); h.step(2);
+    CHECK(game.state() == GameState::Settings, "écran Paramètres ouvert depuis la pause");
+    CHECK((h.hasButton(BTN_SET_FOV_MINUS) && h.hasButton(BTN_SET_FOV_PLUS) && h.hasButton(BTN_SET_DIST_MINUS) && h.hasButton(BTN_SET_DIST_PLUS) &&
+          h.hasButton(BTN_SET_TOUCHSENS_MINUS) && h.hasButton(BTN_SET_TOUCHSENS_PLUS) && h.hasButton(BTN_SET_MOUSE_MINUS) && h.hasButton(BTN_SET_MOUSE_PLUS) &&
+          h.hasButton(BTN_SET_TOUCHMODE) && h.hasButton(BTN_SET_RESET) && h.hasButton(BTN_SET_CLOSE)), "tous les réglages sont présents");
+    CHECK(h.tapButton(BTN_SET_FOV_PLUS), "bouton FOV +"); h.step(1);
+    CHECKF(std::fabs(game.fov() - 73.0f) < 0.01f, "champ de vision +5° -> %.0f°", game.fov());
+    CHECK(h.tapButton(BTN_SET_DIST_PLUS), "bouton distance +"); h.step(1);
+    CHECKF(game.renderDistance() == 5, "distance de rendu +1 -> %d chunks", game.renderDistance());
+    CHECK(h.tapButton(BTN_SET_TOUCHSENS_PLUS), "bouton sensibilité tactile +"); h.step(1);
+    CHECKF(std::fabs(game.touchSensitivity() - 1.15f) < 0.01f, "sensibilité tactile +0,15 -> x %.2f", game.touchSensitivity());
+    CHECK(h.tapButton(BTN_SET_MOUSE_MINUS), "bouton sensibilité souris -"); h.step(1);
+    CHECKF(std::fabs(game.mouseSensitivity() - 0.85f) < 0.01f, "sensibilité souris -0,15 -> x %.2f", game.mouseSensitivity());
+    CHECK(h.tapButton(BTN_SET_TOUCHMODE), "bouton mode tactile (Toujours -> Auto)"); h.step(1);
+    CHECKF(game.touchControlsMode() == 0, "mode tactile cyclé -> Auto (%d)", game.touchControlsMode());
+    CHECK(h.tapButton(BTN_SET_TOUCHMODE), "bouton mode tactile (Auto -> Masqué)"); h.step(1);
+    CHECKF(game.touchControlsMode() == 2, "mode tactile cyclé -> Masqué (%d)", game.touchControlsMode());
+    h.step(2);
+    checkShot("21_settings");
+    {
+        std::ifstream sf(game.settingsPath());
+        std::string txt((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
+        CHECK(txt.find("fov=73.00") != std::string::npos && txt.find("dist=5") != std::string::npos && txt.find("touchmode=2") != std::string::npos,
+              "paramètres écrits sur disque (aetheria_settings.cfg)");
+    }
+    CHECK(h.tapButton(BTN_SET_RESET), "bouton Réinitialiser"); h.step(2);
+    CHECKF(std::fabs(game.fov() - 68.0f) < 0.01f && game.renderDistance() == 4 && std::fabs(game.touchSensitivity() - 1.0f) < 0.01f &&
+           std::fabs(game.mouseSensitivity() - 1.0f) < 0.01f && game.touchControlsMode() == 1,
+           "réinitialisation : 68°, 4 chunks, sensibilités x 1,00, contrôles Toujours");
+    // bornes des réglages
+    game.setFov(10.0f); CHECKF(std::fabs(game.fov() - 55.0f) < 0.01f, "FOV borné à 55°");
+    game.setFov(130.0f); CHECKF(std::fabs(game.fov() - 95.0f) < 0.01f, "FOV borné à 95°");
+    game.setRenderDistance(99); CHECK(game.renderDistance() == 8, "distance de rendu bornée à 8 chunks");
+    game.setRenderDistance(0); CHECK(game.renderDistance() == 2, "distance de rendu bornée à 2 chunks");
+    game.setRenderDistance(4);
+    // FOV et sensibilité souris réellement appliqués en jeu
+    game.setFov(90.0f); game.setMouseSensitivity(0.5f); game.setLook(0.0f, 0.0f);
+    CHECK(h.tapButton(BTN_SET_CLOSE), "retour des paramètres vers la pause"); h.step(2);
+    CHECK(game.state() == GameState::Paused, "retour à la pause");
+    CHECK(h.tapButton(BTN_RESUME), "reprise après réglages"); h.step(2);
+    CHECK(game.state() == GameState::Playing, "jeu repris avec les nouveaux réglages");
+    {
+        game.setLook(0.0f, 0.0f);
+        h.mouseInit(); h.step(1, 0.033f);
+        float y0 = game.playerYaw();
+        h.in.injectMouseMove(h.mouseX + 120.0f, h.mouseY, 0, 0, 0);
+        h.step(2, 0.033f);
+        float dyaw = y0 - game.playerYaw();
+        CHECKF(std::fabs(dyaw - 120.0f * 0.0026f * 0.5f) < 0.06f, "sensibilité souris x 0,50 appliquée (rotation %.3f rad)", dyaw);
+        h.in.injectMouseMove(h.mouseX, h.mouseY, 0, 0, 0); h.step(1, 0.033f);
+    }
+    game.resetSettings(); h.step(1);
+    // retour au titre, écran des mondes
+    CHECK(h.tapButton(BTN_PAUSE), "pause avant de revenir au titre"); h.step(2);
+    CHECK(h.tapButton(BTN_TO_TITLE), "bouton Menu principal"); h.step(2);
+    CHECK(game.state() == GameState::Title, "écran titre retrouvé");
+    SaveData slot1Before; CHECK(game.readSlotInfo(1, slot1Before), "monde 1 lisible avant les essais multi-mondes");
+    auto slot1Bytes = readAllBytes(game.slotSavePath(1));
+    CHECK(h.hasButton(BTN_WORLDS) && h.hasButton(BTN_SETTINGS), "boutons Mes mondes et Paramètres sur le titre");
+    CHECK(h.tapButton(BTN_SETTINGS), "Paramètres depuis le titre"); h.step(2);
+    CHECK(game.state() == GameState::Settings, "paramètres ouverts depuis le titre");
+    h.tapKey(KEY_ESCAPE); h.step(2);
+    CHECK(game.state() == GameState::Title, "Échap referme les paramètres vers le titre");
+    CHECK(h.tapButton(BTN_WORLDS), "bouton Mes mondes"); h.step(2);
+    CHECK(game.state() == GameState::Worlds, "écran des mondes ouvert");
+    CHECK(h.hasButton(BTN_WORLD_SLOT_BASE) && h.hasButton(BTN_WORLD_SLOT_BASE + 3) && h.hasButton(BTN_WORLDS_CLOSE), "4 emplacements et fermeture présents");
+    {
+        UIButton b;
+        CHECK(game.findUiButton(BTN_WORLD_PLAY_BASE, b) && b.enabled, "Jouer actif sur le monde 1");
+        game.findUiButton(BTN_WORLD_PLAY_BASE + 1, b);
+        CHECK(!b.enabled, "Jouer inactif sur l'emplacement vide 2");
+    }
+    CHECK(h.tapButton(BTN_WORLD_SLOT_BASE + 1), "sélection de l'emplacement 2"); h.step(1);
+    CHECK(game.selectedWorldSlot() == 2, "emplacement 2 sélectionné");
+    CHECK(h.tapButton(BTN_WORLD_NEW_BASE + 1), "bouton Nouveau sur l'emplacement 2"); h.step(2);
+    CHECK(game.state() == GameState::WorldSeed && game.seedEditSlot() == 2, "éditeur de graine du monde 2");
+    CHECK(game.seedEditValue() != 0, fmt("graine aléatoire proposée : %u", game.seedEditValue()));
+    CHECK(h.tapButton(BTN_SEED_CLEAR), "touche Effacer"); h.step(1);
+    CHECK(game.seedEditValue() == 0, "graine effacée");
+    for (int d : {4, 2, 4, 2}) { CHECK(h.tapButton(BTN_SEED_DIGIT_BASE + d), fmt("touche graine %d", d)); h.step(1); }
+    CHECKF(game.seedEditValue() == 4242, "graine saisie au clavier tactile : %u", game.seedEditValue());
+    checkShot("23_world_seed");
+    CHECK(h.tapButton(BTN_SEED_OK), "bouton Forger ce monde");
+    CHECK(game.state() == GameState::Loading, "forge du monde 2 lancée");
+    CHECKF(game.currentSlot() == 2 && game.world().seed() == 4242, "monde 2 actif avec la graine 4242 (slot %d, graine %u)", game.currentSlot(), game.world().seed());
+    CHECK(game.savePath().find("aetheria_save_2.bin") != std::string::npos, "fichier propre au monde 2 : " + game.savePath());
+    game.skipLoadingForTest();
+    CHECK(game.state() == GameState::Playing, "monde 2 jouable");
+    game.setTimeOfDay(0.52f); game.setHealth(61.0f); game.setFood(72.0f);
+    h.step(4, 0.033f);
+    CHECK(game.saveGame(), "sauvegarde du monde 2");
+    {
+        SaveData s2;
+        CHECK(game.readSlotInfo(2, s2) && s2.seed == 4242, "monde 2 relu sur disque avec sa graine");
+    }
+    CHECK(readAllBytes(game.slotSavePath(1)) == slot1Bytes, "le fichier du monde 1 est resté intact");
+    // capture de l'écran des mondes avec deux mondes occupés
+    CHECK(h.tapButton(BTN_PAUSE), "pause du monde 2"); h.step(2);
+    CHECK(h.tapButton(BTN_TO_TITLE), "retour au titre depuis le monde 2"); h.step(2);
+    CHECK(game.state() == GameState::Title && game.hasSave(), "Continuer propose le dernier monde (2)");
+    CHECK(h.tapButton(BTN_WORLDS), "réouverture de Mes mondes"); h.step(2);
+    CHECK(game.selectedWorldSlot() == 2, "le dernier monde joué est présélectionné");
+    checkShot("22_worlds");
+    // éditeur : tirage au hasard puis retour
+    CHECK(h.tapButton(BTN_WORLD_NEW_BASE + 2), "Nouveau sur l'emplacement 3"); h.step(2);
+    CHECK(game.state() == GameState::WorldSeed && game.seedEditSlot() == 3, "éditeur de graine du monde 3");
+    CHECK(game.seedEditValue() != 0, "graine initiale non nulle pour le monde 3");
+    CHECK(h.tapButton(BTN_SEED_RANDOM), "bouton Hasard"); h.step(1);
+    CHECK(game.seedEditValue() != 0, fmt("nouvelle graine tirée au hasard : %u", game.seedEditValue()));
+    CHECK(h.tapButton(BTN_SEED_BACK), "retour de l'éditeur de graine"); h.step(2);
+    CHECK(game.state() == GameState::Worlds, "retour à la liste des mondes");
+    CHECK(h.tapButton(BTN_WORLD_DEL_BASE + 1), "bouton Suppr. sur le monde 2"); h.step(2);
+    CHECK(!game.hasSlotSave(2) && !game.hasSlotSave(3), "monde 2 supprimé, monde 3 non forgé");
+    CHECK(game.hasSlotSave(1), "monde 1 toujours conservé");
+    CHECK(h.tapButton(BTN_WORLDS_CLOSE), "fermeture de la liste des mondes"); h.step(2);
+    CHECK(game.state() == GameState::Title, "retour au titre depuis les mondes");
+    game.selectSlot(1); h.step(2);
+    {
+        UIButton b;
+        CHECK(game.findUiButton(BTN_CONTINUE, b) && b.enabled, "Continuer réactivé pour le monde 1");
+    }
+    CHECK(h.tapButton(BTN_CONTINUE), "reprise du monde 1"); h.step(2);
+    CHECK(game.state() == GameState::Loading, "chargement du monde 1");
+    game.skipLoadingForTest();
+    CHECK(game.state() == GameState::Playing && game.world().seed() == slot1Before.seed, "monde 1 restauré avec sa graine d'origine");
+    // captures panoramiques v0.6.0 : reliefs de jour, crépuscule doré, aurores nocturnes
+    {
+        game.setTimeOfDay(0.52f); game.setHealth(100.0f); game.setFood(92.0f); game.setCold(0.0f);
+        h.step(45, 0.05f);
+        Vec3 sp = game.playerPos();
+        int px0 = int(std::floor(sp.x)), pz0 = int(std::floor(sp.z));
+        int bx = px0, bz = pz0, bestH = -1;
+        for (int dx = -28; dx <= 28; dx += 3) for (int dz = -28; dz <= 28; dz += 3) {
+            TerrainColumn tc = game.world().terrainAt(px0 + dx, pz0 + dz);
+            if (tc.height > bestH) { bestH = tc.height; bx = px0 + dx; bz = pz0 + dz; }
+        }
+        // Point de vue : au-dessus du vallon d'apparition déjà chargé, face au sommet voisin.
+        float dxp = float(bx) + 0.5f - sp.x, dzp = float(bz) + 0.5f - sp.z;
+        float yawPeak = std::atan2(-dxp, -dzp);
+        game.setPlayerPos({sp.x, sp.y + 5.0f, sp.z});
+        game.setLook(yawPeak, -0.07f);
+        game.setTimeOfDay(0.44f);
+        checkShot("24_day_panorama");
+        {
+            float t = 0.745f;
+            float ang = (t - 0.25f) * 2.0f * PI;
+            float yawSun = std::atan2(-std::cos(ang) * 0.92f, -0.36f);
+            game.setTimeOfDay(t);
+            game.setPlayerPos({sp.x, sp.y + 6.0f, sp.z});
+            game.setLook(yawSun, 0.02f);
+            checkShot("25_sunset_vista");
+        }
+        game.setTimeOfDay(0.93f);
+        game.setPlayerPos({sp.x, sp.y + 6.0f, sp.z});
+        game.setLook(yawPeak + 2.4f, 0.40f);
+        checkShot("26_aurora_night");
+        game.setTimeOfDay(0.52f);
+        game.setPlayerPos(sp);
+        game.setHealth(100.0f); game.setFood(95.0f);
+    }
+    // persistance des paramètres et du dernier monde entre deux initialisations
+    game.setFov(82.0f); game.setRenderDistance(5); game.setTouchSensitivity(1.3f); game.setMouseSensitivity(0.7f); game.setTouchControlsMode(0);
+    CHECK(game.saveGame(), "sauvegarde avant réinitialisation");
+    game.shutdown();
+    {
+        Game gameB;
+        CHECK(gameB.init(saveDir, gFbW, gFbH), "seconde initialisation (test de persistance)");
+        CHECKF(std::fabs(gameB.fov() - 82.0f) < 0.01f && gameB.renderDistance() == 5 && std::fabs(gameB.touchSensitivity() - 1.3f) < 0.01f && std::fabs(gameB.mouseSensitivity() - 0.7f) < 0.01f,
+               "paramètres rechargés du disque (FOV %.0f, %d chunks, tactile x %.2f, souris x %.2f)", gameB.fov(), gameB.renderDistance(), gameB.touchSensitivity(), gameB.mouseSensitivity());
+        CHECK(gameB.touchControlsMode() == 0, "mode tactile Auto rechargé");
+        CHECK(gameB.currentSlot() == 1 && gameB.hasSave(), "dernier monde mémorisé et sauvegarde détectée au démarrage");
+        gameB.resetSettings();
+        gameB.shutdown();
     }
 
     // ---------------------------------------------------------------- clôture
@@ -1307,8 +1639,10 @@ int main(int argc, char** argv) {
     mkdir(tmpDir.c_str(), 0700);
     std::string saveDir = tmpDir + "/saves";
     mkdir(saveDir.c_str(), 0700);
-    std::string savePath = saveDir + "/aetheria_save.bin";
-    std::remove(savePath.c_str());
+    // Départ propre : efface les sauvegardes des 4 emplacements et les paramètres d'un essai précédent.
+    std::remove((saveDir + "/aetheria_save.bin").c_str());
+    for (int s = 2; s <= 4; ++s) std::remove((saveDir + "/aetheria_save_" + std::to_string(s) + ".bin").c_str());
+    std::remove((saveDir + "/aetheria_settings.cfg").c_str());
     if (gShotsEnabled) mkdir(gShotsDir.c_str(), 0700);
 
     auto t0 = std::chrono::steady_clock::now();
