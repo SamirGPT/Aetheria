@@ -85,6 +85,7 @@ Tous les APK sont construits avec la même base de code finale (session unique) 
 
 | Jalon | Tag annoté | Contenu | APK | Heure du build | Taille (octets) | SHA-256 |
 |---|---|---|---|---|---|---|
+| v0.1.0 | `v0.1.0` | Squelette APK + NativeActivity + moteur voxel + vue 1re personne + HUD/FPS + build reproductible | `releases/Aetheria-v0.1.0.apk` | 18:21:03 | 2 008 092 | `b23812946566e2edeb1841b547b6150ff577f5f481d06ac9a425a62c0acdd4b1` |
 
 Détail des jalons :
 - **v0.1.0** : squelette APK + NativeActivity + moteur voxel + vue première personne + HUD/FPS + build reproductible.
