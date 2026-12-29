@@ -30,17 +30,18 @@ static const char* kWorldVS = R"GLSL(#version 300 es
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec2 aUV;
 layout(location=2) in vec3 aLight;
+layout(location=3) in vec3 aTint;
 uniform mat4 uViewProj;
-out vec2 vUV; out vec3 vLight; out vec3 vWorld;
+out vec2 vUV; out vec3 vLight; out vec3 vWorld; out vec3 vTint;
 void main() {
-    vUV = aUV; vLight = aLight; vWorld = aPos;
+    vUV = aUV; vLight = aLight; vWorld = aPos; vTint = aTint;
     gl_Position = uViewProj * vec4(aPos, 1.0);
 }
 )GLSL";
 
 static const char* kWorldFS = R"GLSL(#version 300 es
 precision mediump float;
-in vec2 vUV; in vec3 vLight; in vec3 vWorld;
+in vec2 vUV; in vec3 vLight; in vec3 vWorld; in vec3 vTint;
 uniform sampler2D uAtlas;
 uniform vec3 uCamPos; uniform vec3 uFogColor;
 uniform float uFogStart, uFogEnd, uDay, uTime;
@@ -48,6 +49,19 @@ uniform vec3 uDayAmbient, uNightTint;
 uniform int uMode;
 out vec4 o;
 void main() {
+    if (uMode >= 2) {
+        // LOD lointain : couleur procédurale unie, éclairage simplifié et brume.
+        float skyL = clamp(vLight.y, 0.0, 1.0);
+        vec3 skyColL = mix(uNightTint, uDayAmbient, uDay) * (skyL * skyL * 0.72 + skyL * 0.28);
+        vec3 lightL = skyColL + vec3(0.045, 0.05, 0.075);
+        vec3 colL = vTint * lightL * vLight.x;
+        float distL = distance(vWorld, uCamPos);
+        float fogL = clamp((distL - uFogStart) / max(1.0, uFogEnd - uFogStart), 0.0, 1.0);
+        fogL = fogL * fogL * (3.0 - 2.0 * fogL);
+        colL = mix(colL, uFogColor, fogL);
+        o = vec4(colL, (uMode == 3) ? 0.93 : 1.0);
+        return;
+    }
     vec4 tex = texture(uAtlas, vUV);
     if (uMode == 0 && tex.a < 0.35) discard;
     float sky = clamp(vLight.y, 0.0, 1.0);
@@ -56,7 +70,8 @@ void main() {
     vec3 skyCol = mix(uNightTint, uDayAmbient, uDay) * (sky * sky * 0.72 + sky * 0.28);
     vec3 blkCol = vec3(1.0, 0.76, 0.44) * (blk * 1.5) * (blk * 0.45 + 0.55);
     vec3 light = max(skyCol, blkCol) + vec3(0.045, 0.05, 0.075);
-    vec3 col = tex.rgb * light * shade;
+    // Teinte procédurale par biome (herbe, feuillage, eau) + éclairage.
+    vec3 col = tex.rgb * vTint * light * shade;
     if (uMode == 1) {
         float w = sin(vWorld.x * 1.2 + uTime * 1.6) * sin(vWorld.z * 1.05 - uTime * 1.25);
         float w2 = sin(vWorld.x * 0.37 - uTime * 0.55 + vWorld.z * 0.43);
@@ -65,6 +80,11 @@ void main() {
         float sparkle = pow(max(0.0, w * 0.65 + w2 * 0.35), 7.0);
         vec3 glint = mix(vec3(0.85, 0.95, 1.0), vec3(0.22, 0.82, 0.92), clamp(1.0 - uDay * 1.35, 0.0, 1.0));
         col += glint * sparkle * mix(0.22, 0.42, 1.0 - uDay);
+        // Reflet du ciel (Fresnel simplifié) pour un rendu plus réaliste.
+        vec3 V = normalize(uCamPos - vWorld);
+        float fres = pow(1.0 - clamp(V.y, 0.0, 1.0), 3.0);
+        vec3 skyRefl = mix(vec3(0.20, 0.26, 0.44), vec3(0.62, 0.78, 0.95), uDay);
+        col = mix(col, skyRefl, fres * 0.42);
     }
     float dist = distance(vWorld, uCamPos);
     float fog = clamp((dist - uFogStart) / max(1.0, uFogEnd - uFogStart), 0.0, 1.0);
@@ -484,6 +504,18 @@ bool Renderer::init() {
     buildTerrainAtlas(terrain);
     buildItemAtlas(items);
     buildFontAtlas(font);
+    // Couleur moyenne de chaque tuile (LOD lointain) : moyenne des pixels opaques.
+    for (int t = 0; t < 64; ++t) {
+        double sr = 0, sg = 0, sb = 0; int n = 0;
+        int tx = (t & 7) * TILE_PX, ty = ((t >> 3) & 7) * TILE_PX;
+        for (int y = 0; y < TILE_PX; ++y) for (int x = 0; x < TILE_PX; ++x) {
+            const uint8_t* px = &terrain.rgba[((ty + y) * terrain.w + tx + x) * 4];
+            if (px[3] < 96) continue;
+            sr += px[0]; sg += px[1]; sb += px[2]; ++n;
+        }
+        if (n > 0) tileAvg_[t] = Vec3{float(sr / n / 255.0), float(sg / n / 255.0), float(sb / n / 255.0)};
+        else tileAvg_[t] = Vec3{0.5f, 0.5f, 0.5f};
+    }
     atlasTex_ = makeTexture(terrain);
     itemTex_ = makeTexture(items);
     fontTex_ = makeTexture(font);
@@ -550,17 +582,48 @@ void Renderer::buildCubeAndLineBuffers() {
     glBindVertexArray(0);
 }
 
+// Sommet GPU compact (24 octets au lieu de 44) : position float, UV 16 bits normalisés,
+// éclairage et teinte en octets normalisés. La copie CPU du maillage est libérée après envoi.
+struct GpuVertex {
+    float x, y, z;
+    uint16_t u, v;
+    uint8_t shade, sky, blk;
+    uint8_t r, g, b;
+    uint8_t pad;
+};
+static_assert(sizeof(GpuVertex) == 24, "GpuVertex doit rester compact (24 octets)");
+
+static inline uint8_t toU8(float f) {
+    return uint8_t(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f);
+}
+static inline uint16_t toU16(float f) {
+    return uint16_t(std::clamp(f, 0.0f, 1.0f) * 65535.0f + 0.5f);
+}
+
 void Renderer::uploadMesh(GpuMesh& mesh, const std::vector<Vertex>& verts) {
     if (!mesh.vao) {
         glGenVertexArrays(1, &mesh.vao); glGenBuffers(1, &mesh.vbo);
         glBindVertexArray(mesh.vao); glBindBuffer(GL_ARRAY_BUFFER, mesh.vbo);
-        glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)0);
-        glEnableVertexAttribArray(1); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)(3 * sizeof(float)));
-        glEnableVertexAttribArray(2); glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)(5 * sizeof(float)));
+        glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GpuVertex), (void*)0);
+        glEnableVertexAttribArray(1); glVertexAttribPointer(1, 2, GL_UNSIGNED_SHORT, GL_TRUE, sizeof(GpuVertex), (void*)12);
+        glEnableVertexAttribArray(2); glVertexAttribPointer(2, 3, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(GpuVertex), (void*)16);
+        glEnableVertexAttribArray(3); glVertexAttribPointer(3, 3, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(GpuVertex), (void*)19);
     } else {
         glBindVertexArray(mesh.vao); glBindBuffer(GL_ARRAY_BUFFER, mesh.vbo);
     }
-    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(verts.size() * sizeof(Vertex)), verts.empty() ? nullptr : verts.data(), GL_STATIC_DRAW);
+    static std::vector<GpuVertex> packed;
+    packed.resize(verts.size());
+    for (size_t i = 0; i < verts.size(); ++i) {
+        const Vertex& src = verts[i];
+        GpuVertex& d = packed[i];
+        d.x = src.x; d.y = src.y; d.z = src.z;
+        d.u = toU16(src.u); d.v = toU16(src.v);
+        d.shade = toU8(src.shade); d.sky = toU8(src.sky); d.blk = toU8(src.blk);
+        d.r = toU8(src.r); d.g = toU8(src.g); d.b = toU8(src.b);
+        d.pad = 0;
+    }
+    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(packed.size() * sizeof(GpuVertex)), packed.empty() ? nullptr : packed.data(), GL_STATIC_DRAW);
+    packed.clear(); packed.shrink_to_fit();
     mesh.count = int(verts.size());
     mesh.built = true;
 }
@@ -601,7 +664,7 @@ void Renderer::renderBackdrop(const ViewState& v) {
 }
 
 void Renderer::drawChunks(const ViewState& v, const Mat4& viewProj, bool water) {
-    const World& world = *v.world;
+    World& world = *v.world;
     glUseProgram(worldProg_);
     glUniformMatrix4fv(wu_.viewProj, 1, GL_FALSE, viewProj.m);
     Vec3 eye = v.cam.eye;
@@ -622,17 +685,19 @@ void Renderer::drawChunks(const ViewState& v, const Mat4& viewProj, bool water) 
 
     auto& map = water ? waterMeshes_ : solidMeshes_;
     Vec3 fwd = v.cam.forward();
-    float cullR = v.fogEnd + 12.0f;
+    float cullR = std::max(v.fogEnd + 12.0f, float(v.nearRadiusChunks * CHUNK_W + 28));
     struct DrawItem { GpuMesh* mesh; float dist; };
     std::vector<DrawItem> items;
     for (auto& [key, ptr] : world.chunks()) {
         Chunk& c = *ptr;
         if (!c.meshBuilt) continue;
         auto& mesh = map[key];
-        const auto& verts = water ? c.waterMesh : c.solidMesh;
+        auto& verts = water ? c.waterMesh : c.solidMesh;
         if (!mesh.built || mesh.revision != c.meshRevision) {
             uploadMesh(mesh, verts);
             mesh.revision = c.meshRevision;
+            // La copie CPU n'est plus nécessaire : le monde la reconstruit depuis les blocs si on édite.
+            std::vector<Vertex>().swap(verts);
         }
         if (mesh.count == 0) continue;
         Vec3 center{c.cx * float(CHUNK_W) + 8.0f, 48.0f, c.cz * float(CHUNK_W) + 8.0f};
@@ -642,11 +707,155 @@ void Renderer::drawChunks(const ViewState& v, const Mat4& viewProj, bool water) 
         if (dot(to, fwd) < -30.0f) continue;
         items.push_back({&mesh, dist});
     }
+    // Tri : opaque de proche en loin (moins d'overdraw), eau de loin en proche (mélange correct).
     if (water) std::sort(items.begin(), items.end(), [](const DrawItem& a, const DrawItem& b) { return a.dist > b.dist; });
+    else std::sort(items.begin(), items.end(), [](const DrawItem& a, const DrawItem& b) { return a.dist < b.dist; });
     for (auto& it : items) {
         glBindVertexArray(it.mesh->vao);
         glDrawArrays(GL_TRIANGLES, 0, it.mesh->count);
     }
+}
+
+// ---------------------------------------------------------------------------
+// LOD lointain : une cellule par chunk (16×16 blocs), construite à partir des
+// hauteurs/climats de terrainAt. Rendu par-dessus la zone détaillée jusqu'à
+// farRadiusChunks, avec falaises et eau simplifiée. Reconstruit quand le joueur
+// change de chunk (les colonnes sont déjà en cache).
+// ---------------------------------------------------------------------------
+static inline Vec3 vmul(const Vec3& a, const Vec3& b) { return Vec3{a.x * b.x, a.y * b.y, a.z * b.z}; }
+static inline float lodHash01(int x, int z, uint32_t salt) {
+    return float(hash32(uint32_t(x) * 73856093u ^ uint32_t(z) * 19349663u ^ salt) & 1023u) / 1023.0f;
+}
+
+void Renderer::rebuildFarTerrain(const ViewState& v) {
+    if (!v.world) return;
+    World& world = *v.world;
+    int ccx = floorDiv(int(std::floor(v.cam.eye.x)), CHUNK_W);
+    int ccz = floorDiv(int(std::floor(v.cam.eye.z)), CHUNK_W);
+    int nearR = std::clamp(v.nearRadiusChunks, 0, MAX_RENDER_DIST);
+    int farR = std::clamp(v.farRadiusChunks, nearR, 20);
+    uint64_t key = (uint64_t(uint32_t(ccx)) << 44) ^ (uint64_t(uint32_t(ccz)) << 12) ^ (uint64_t(nearR) << 4) ^ uint64_t(farR);
+    if (farBuilt_ && key == farKey_) return;
+    farBuilt_ = true; farKey_ = key;
+    farSolidCpu_.clear(); farWaterCpu_.clear();
+    if (farR > nearR) {
+        // Cellules fines de 8×8 blocs, alignées sur les chunks : 2 cellules par chunk.
+        const int HALF = 2; // blocs par demi-chunk
+        const int fR = farR * HALF;
+        const int S = 2 * fR + 1;
+        auto fi = [&](int fx, int fz) { return (fz + fR) * S + (fx + fR); };
+        std::vector<TerrainColumn> cols(S * S);
+        const int bx0 = ccx * CHUNK_W, bz0 = ccz * CHUNK_W;
+        for (int fz = -fR; fz <= fR; ++fz) for (int fx = -fR; fx <= fR; ++fx) {
+            int wx = bx0 + fx * 8 + 4, wz = bz0 + fz * 8 + 4;
+            cols[fi(fx, fz)] = world.terrainAt(wx, wz);
+        }
+        // Zone couverte par les chunks détaillés (en cellules fines).
+        const int nb = nearR * HALF;
+        auto inNear = [&](int fx, int fz) { return fx >= -nb && fx <= nb + 1 && fz >= -nb && fz <= nb + 1; };
+        auto tintFor = [](const TerrainColumn& tc, uint8_t tile) -> Vec3 {
+            BiomeColors bc = biomeColorsFor(tc.biome);
+            if (tile == TILE_GRASS_TOP || tile == TILE_MOSS_TOP || tile == TILE_MOSS_CARPET) return bc.grass;
+            if (tile == TILE_LEAVES) return bc.foliage;
+            if (tile == TILE_WATER || tile == TILE_ICE) return bc.water;
+            return Vec3{1.0f, 1.0f, 1.0f};
+        };
+        auto pushV = [](std::vector<Vertex>& out, float x, float y, float z, float shade, float sky, const Vec3& c) {
+            Vertex vert;
+            vert.x = x; vert.y = y; vert.z = z; vert.u = 0.5f; vert.v = 0.5f;
+            vert.shade = shade; vert.sky = sky; vert.blk = 0.0f;
+            vert.r = c.x; vert.g = c.y; vert.b = c.z;
+            out.push_back(vert);
+        };
+        const int dx4[4] = {1, -1, 0, 0};
+        const int dz4[4] = {0, 0, 1, -1};
+        const float sideShade[4] = {0.84f, 0.76f, 0.90f, 0.72f};
+        const Vec3 waterAvg = tileAvg_[TILE_WATER];
+        auto hAt = [&](int fx, int fz) -> int {
+            if (fx < -fR || fx > fR || fz < -fR || fz > fR) return -1000;
+            return std::clamp(cols[fi(fx, fz)].height, 4, WORLD_H - 6);
+        };
+        for (int fz = -fR; fz <= fR; ++fz) for (int fx = -fR; fx <= fR; ++fx) {
+            if (inNear(fx, fz)) continue;
+            const TerrainColumn& tc = cols[fi(fx, fz)];
+            int h = std::clamp(tc.height, 4, WORLD_H - 6);
+            float x0 = float(bx0 + fx * 8), z0 = float(bz0 + fz * 8);
+            float x1 = x0 + 8.0f, z1 = z0 + 8.0f;
+            float y = float(h);
+            float var = 0.98f + 0.04f * lodHash01(ccx * 2 + fx, ccz * 2 + fz, 0x10D5u);
+            // Dessus coloré selon la tuile de surface et la teinte du biome.
+            // Les cellules immergées ne dessinent pas de fond : la nappe d'eau LOD reste propre.
+            const bool dry = h >= SEA_LEVEL;
+            Vec3 top = vmul(tileAvg_[tc.topTile & 63], tintFor(tc, tc.topTile)) * var;
+            if (dry) {
+                std::vector<Vertex>& out = farSolidCpu_;
+                pushV(out, x0, y, z0, 1.0f, 1.0f, top);
+                pushV(out, x0, y, z1, 1.0f, 1.0f, top);
+                pushV(out, x1, y, z1, 1.0f, 1.0f, top);
+                pushV(out, x0, y, z0, 1.0f, 1.0f, top);
+                pushV(out, x1, y, z1, 1.0f, 1.0f, top);
+                pushV(out, x1, y, z0, 1.0f, 1.0f, top);
+            }
+            // Falaises verticales vers les voisins plus bas (silhouette fermée).
+            Vec3 sideCol = vmul(tileAvg_[tc.sideTile & 63], tintFor(tc, tc.sideTile)) * (0.92f + 0.08f * var);
+            for (int d = 0; dry && d < 4; ++d) {
+                int nx = fx + dx4[d], nz = fz + dz4[d];
+                int nh = hAt(nx, nz);
+                if (nh < 0 || nh >= h) continue;
+                float yb = float(nh);
+                std::vector<Vertex>& out = farSolidCpu_;
+                auto quad = [&](float ax, float az, float bx, float bz, float cx2, float cz2, float dx, float dz) {
+                    pushV(out, ax, yb, az, sideShade[d], 1.0f, sideCol);
+                    pushV(out, bx, yb, bz, sideShade[d], 1.0f, sideCol);
+                    pushV(out, cx2, y, cz2, sideShade[d], 1.0f, sideCol);
+                    pushV(out, ax, yb, az, sideShade[d], 1.0f, sideCol);
+                    pushV(out, cx2, y, cz2, sideShade[d], 1.0f, sideCol);
+                    pushV(out, dx, y, dz, sideShade[d], 1.0f, sideCol);
+                };
+                if (d == 0) quad(x1, z1, x1, z0, x1, z0, x1, z1);
+                else if (d == 1) quad(x0, z0, x0, z1, x0, z1, x0, z0);
+                else if (d == 2) quad(x0, z1, x1, z1, x1, z1, x0, z1);
+                else quad(x1, z0, x0, z0, x0, z0, x1, z0);
+            }
+            // Eau : nappe simplifiée au niveau de la mer pour les cellules immergées.
+            if (h < SEA_LEVEL) {
+                float wy = float(SEA_LEVEL) + 0.82f;
+                Vec3 wcol = vmul(waterAvg, tintFor(tc, TILE_WATER)) * (0.97f + 0.06f * var);
+                std::vector<Vertex>& out = farWaterCpu_;
+                pushV(out, x0, wy, z0, 1.0f, 1.0f, wcol);
+                pushV(out, x0, wy, z1, 1.0f, 1.0f, wcol);
+                pushV(out, x1, wy, z1, 1.0f, 1.0f, wcol);
+                pushV(out, x0, wy, z0, 1.0f, 1.0f, wcol);
+                pushV(out, x1, wy, z1, 1.0f, 1.0f, wcol);
+                pushV(out, x1, wy, z0, 1.0f, 1.0f, wcol);
+            }
+        }
+    }
+    uploadMesh(farSolid_, farSolidCpu_);
+    uploadMesh(farWater_, farWaterCpu_);
+    std::vector<Vertex>().swap(farSolidCpu_);
+    std::vector<Vertex>().swap(farWaterCpu_);
+}
+
+void Renderer::drawFarTerrain(const ViewState& v, const Mat4& viewProj, bool water) {
+    GpuMesh& mesh = water ? farWater_ : farSolid_;
+    if (!mesh.built || mesh.count == 0) return;
+    glUseProgram(worldProg_);
+    glUniformMatrix4fv(wu_.viewProj, 1, GL_FALSE, viewProj.m);
+    Vec3 eye = v.cam.eye;
+    glUniform3f(wu_.camPos, eye.x, eye.y, eye.z);
+    Vec3 fog = v.underwater ? Vec3{0.05f, 0.24f, 0.36f} : v.fogColor;
+    float fogStart = v.underwater ? 0.0f : v.fogStart;
+    float fogEnd = v.underwater ? 22.0f : v.fogEnd;
+    glUniform3f(wu_.fogColor, fog.x, fog.y, fog.z);
+    glUniform1f(wu_.fogStart, fogStart); glUniform1f(wu_.fogEnd, fogEnd);
+    glUniform1f(wu_.day, v.dayFactor);
+    glUniform1f(wu_.time, v.domeTime);
+    glUniform1i(wu_.mode, water ? 3 : 2);
+    glUniform3f(wu_.dayAmbient, 1.0f, 0.96f, 0.88f);
+    glUniform3f(wu_.nightTint, 0.27f, 0.34f, 0.58f);
+    glBindVertexArray(mesh.vao);
+    glDrawArrays(GL_TRIANGLES, 0, mesh.count);
 }
 
 void Renderer::emitCube(const Mat4& mvp, const Mat4& model, Vec3 localMin, Vec3 size, uint32_t color, float light, const Vec3& camPos, float fogStart, float fogEnd, const Vec3& fogColor, float alpha) {
@@ -805,6 +1014,71 @@ void Renderer::drawEntities(const ViewState& v, const Mat4& viewProj) {
             cube(-0.2f, 0.44f + bob, 0.3f, 0.08f, 0.3f, 0.08f, mid, -0.3f, 0, 0);
             cube(0.2f, 0.44f + bob, 0.3f, 0.08f, 0.3f, 0.08f, mid, -0.3f, 0, 0);
         } break;
+        case 5: { // Lièvre d'Éther : petit quadrupède bondissant, oreilles longues et yeux lumineux
+            float sw = std::sin(e.phase) * 0.6f, sw2 = std::sin(e.phase + PI) * 0.6f;
+            uint32_t fur = packF(0.82f, 0.78f, 0.68f), furD = packF(0.62f, 0.55f, 0.46f), furL = packF(0.93f, 0.91f, 0.86f);
+            uint32_t glow = packF(0.62f, 0.95f, 1.0f), ear = packF(0.98f, 0.72f, 0.82f);
+            float bob = std::sin(e.phase * 1.7f) * 0.03f;
+            cube(0, 0.34f + bob, 0.02f, 0.30f, 0.28f, 0.52f, fur);
+            cube(0, 0.38f + bob, 0.24f, 0.17f, 0.17f, 0.13f, furL);
+            cube(0, 0.56f + bob, -0.24f, 0.24f, 0.23f, 0.26f, fur);
+            cube(0, 0.50f + bob, -0.38f, 0.14f, 0.11f, 0.10f, furL);
+            cube(-0.11f, 0.62f + bob, -0.34f, 0.045f, 0.05f, 0.04f, glow);
+            cube(0.11f, 0.62f + bob, -0.34f, 0.045f, 0.05f, 0.04f, glow);
+            cube(-0.08f, 0.80f + bob, -0.22f, 0.065f, 0.30f, 0.05f, fur, 0.0f, 0.0f, -0.16f);
+            cube(0.08f, 0.80f + bob, -0.22f, 0.065f, 0.30f, 0.05f, fur, 0.0f, 0.0f, 0.16f);
+            cube(-0.085f, 0.81f + bob, -0.25f, 0.032f, 0.22f, 0.03f, ear, 0.0f, 0.0f, -0.16f);
+            cube(0.085f, 0.81f + bob, -0.25f, 0.032f, 0.22f, 0.03f, ear, 0.0f, 0.0f, 0.16f);
+            cube(-0.11f, 0.15f, -0.16f, 0.09f, 0.30f, 0.09f, furD, sw, 0, 0);
+            cube(0.11f, 0.15f, -0.16f, 0.09f, 0.30f, 0.09f, furD, sw2, 0, 0);
+            cube(-0.13f, 0.20f, 0.20f, 0.11f, 0.40f, 0.14f, furD, sw2 * 0.7f, 0, 0);
+            cube(0.13f, 0.20f, 0.20f, 0.11f, 0.40f, 0.14f, furD, sw * 0.7f, 0, 0);
+        } break;
+        case 6: { // Cerf des Brumes : grand cervidé au bois lumineux
+            float sw = std::sin(e.phase) * 0.55f, sw2 = std::sin(e.phase + PI) * 0.55f;
+            uint32_t coat = packF(0.60f, 0.42f, 0.30f), coatD = packF(0.42f, 0.29f, 0.21f), belly = packF(0.84f, 0.76f, 0.64f);
+            uint32_t antler = packF(0.86f, 0.93f, 0.98f), mist = packF(0.62f, 0.95f, 1.0f);
+            float bob = std::sin(e.phase * 2.0f) * 0.02f;
+            cube(0, 1.16f + bob, 0.04f, 0.56f, 0.52f, 1.12f, coat);
+            cube(0, 1.02f + bob, 0.10f, 0.44f, 0.20f, 0.86f, belly);
+            cube(0, 1.24f + bob, 0.62f, 0.16f, 0.20f, 0.16f, belly);
+            cube(0, 1.44f + bob, -0.52f, 0.30f, 0.46f, 0.26f, coat);
+            cube(0, 1.72f + bob, -0.66f, 0.28f, 0.26f, 0.38f, coat);
+            cube(0, 1.64f + bob, -0.86f, 0.17f, 0.15f, 0.16f, belly);
+            cube(-0.13f, 1.78f + bob, -0.78f, 0.05f, 0.06f, 0.05f, packF(0.05f, 0.05f, 0.07f));
+            cube(0.13f, 1.78f + bob, -0.78f, 0.05f, 0.06f, 0.05f, packF(0.05f, 0.05f, 0.07f));
+            cube(-0.22f, 1.80f + bob, -0.52f, 0.16f, 0.10f, 0.07f, coatD, 0, 0, -0.5f);
+            cube(0.22f, 1.80f + bob, -0.52f, 0.16f, 0.10f, 0.07f, coatD, 0, 0, 0.5f);
+            cube(-0.11f, 2.02f + bob, -0.58f, 0.055f, 0.42f, 0.055f, antler, 0.15f, 0, -0.32f);
+            cube(0.11f, 2.02f + bob, -0.58f, 0.055f, 0.42f, 0.055f, antler, 0.15f, 0, 0.32f);
+            cube(-0.23f, 2.18f + bob, -0.50f, 0.045f, 0.30f, 0.045f, antler, 0.1f, 0, -0.85f);
+            cube(0.23f, 2.18f + bob, -0.50f, 0.045f, 0.30f, 0.045f, antler, 0.1f, 0, 0.85f);
+            cube(-0.33f, 2.07f + bob, -0.58f, 0.045f, 0.22f, 0.045f, antler, -0.2f, 0, -1.25f);
+            cube(0.33f, 2.07f + bob, -0.58f, 0.045f, 0.22f, 0.045f, antler, -0.2f, 0, 1.25f);
+            cube(-0.035f, 2.26f + bob, -0.62f, 0.05f, 0.05f, 0.12f, mist, 0.4f, 0, 0);
+            cube(0.035f, 2.26f + bob, -0.62f, 0.05f, 0.05f, 0.12f, mist, 0.4f, 0, 0);
+            cube(-0.18f, 0.42f, -0.40f, 0.11f, 0.84f, 0.11f, coatD, sw, 0, 0);
+            cube(0.18f, 0.42f, -0.40f, 0.11f, 0.84f, 0.11f, coatD, sw2, 0, 0);
+            cube(-0.18f, 0.42f, 0.46f, 0.11f, 0.84f, 0.11f, coatD, sw2, 0, 0);
+            cube(0.18f, 0.42f, 0.46f, 0.11f, 0.84f, 0.11f, coatD, sw, 0, 0);
+        } break;
+        case 7: { // Papillon de Sève : ailes colorées battant vivement
+            uint32_t c1, c2;
+            switch (e.variant & 3u) {
+                case 0: c1 = packF(1.0f, 0.84f, 0.36f); c2 = packF(1.0f, 0.55f, 0.25f); break;
+                case 1: c1 = packF(1.0f, 0.62f, 0.84f); c2 = packF(0.72f, 0.50f, 1.0f); break;
+                case 2: c1 = packF(0.45f, 0.92f, 1.0f); c2 = packF(0.34f, 0.62f, 1.0f); break;
+                default: c1 = packF(0.72f, 1.0f, 0.58f); c2 = packF(0.38f, 0.82f, 0.52f); break;
+            }
+            float flap = 0.15f + std::sin(e.phase) * 0.95f;
+            float bob = std::sin(e.phase * 0.35f) * 0.03f;
+            cube(0, 0.20f + bob, 0.0f, 0.045f, 0.045f, 0.20f, packF(0.16f, 0.12f, 0.10f));
+            cube(0, 0.26f + bob, -0.12f, 0.05f, 0.05f, 0.05f, packF(0.20f, 0.16f, 0.12f));
+            cube(-0.16f, 0.22f + bob, 0.0f, 0.28f, 0.025f, 0.22f, c1, 0, 0, flap, 0.95f);
+            cube(0.16f, 0.22f + bob, 0.0f, 0.28f, 0.025f, 0.22f, c1, 0, 0, -flap, 0.95f);
+            cube(-0.37f, 0.22f + bob, 0.0f, 0.16f, 0.02f, 0.15f, c2, 0, 0, flap * 1.15f, 0.9f);
+            cube(0.37f, 0.22f + bob, 0.0f, 0.16f, 0.02f, 0.15f, c2, 0, 0, -flap * 1.15f, 0.9f);
+        } break;
         case 4: { // Objet au sol : petit cube lumineux tournant
             float spin = e.phase;
             uint32_t col = e.color ? e.color : packF(0.95f, 0.8f, 0.3f);
@@ -961,7 +1235,7 @@ void Renderer::drawHand(const ViewState& v, const Mat4& viewProj) {
     if (!v.showHand) return;
     Vec3 eye = v.cam.eye, f = v.cam.forward(), r = v.cam.right(), u = v.cam.up();
     float swing = std::sin(v.handSwing * PI) * 0.28f;
-    Vec3 base = eye + f * 0.62f + r * 0.36f - u * 0.33f - u * (swing * 0.2f) + r * (swing * 0.1f);
+    Vec3 base = eye + f * 0.86f + r * 0.53f - u * 0.47f - u * (swing * 0.2f) + r * (swing * 0.1f);
     Mat4 parent = translate(base) * rotateY(v.cam.yaw + 0.25f) * rotateX(v.cam.pitch - 0.25f + swing * 1.4f) * rotateZ(0.15f) * scaleM({1, 1, 1});
     float light = v.dayFactor;
     dLastCam_.x = light;
@@ -969,33 +1243,16 @@ void Renderer::drawHand(const ViewState& v, const Mat4& viewProj) {
     uint32_t col = packF(0.86f, 0.66f, 0.5f); // main / manche
     Vec3 fog = v.fogColor;
     if (it != 0 && itemIsPlaceable(it) && blockDef(itemDef(it).placeBlock).opaque) {
-        // Couleur moyenne dérivée de la tuile supérieure (palette simplifiée)
-        col = packF(0.62f, 0.62f, 0.66f);
-        switch (itemDef(it).placeBlock) {
-            case BLOCK_GRASS: col = packF(0.28f, 0.62f, 0.4f); break;
-            case BLOCK_DIRT: col = packF(0.42f, 0.3f, 0.22f); break;
-            case BLOCK_SAND: col = packF(0.8f, 0.64f, 0.44f); break;
-            case BLOCK_LOG: col = packF(0.48f, 0.32f, 0.2f); break;
-            case BLOCK_LEAVES: col = packF(0.86f, 0.56f, 0.2f); break;
-            case BLOCK_PLANKS: col = packF(0.74f, 0.55f, 0.34f); break;
-            case BLOCK_CRAFT_TABLE: col = packF(0.56f, 0.4f, 0.25f); break;
-            case BLOCK_SNOW: col = packF(0.9f, 0.94f, 0.97f); break;
-            case BLOCK_STONE_BRICK: col = packF(0.52f, 0.55f, 0.6f); break;
-            case BLOCK_BASALT: col = packF(0.3f, 0.27f, 0.3f); break;
-            case BLOCK_EMBER: col = packF(0.85f, 0.36f, 0.18f); break;
-            case BLOCK_COAL_ORE: col = packF(0.3f, 0.31f, 0.36f); break;
-            case BLOCK_IRON_ORE: col = packF(0.66f, 0.55f, 0.46f); break;
-            case BLOCK_AETHER_ORE: col = packF(0.3f, 0.66f, 0.74f); break;
-            case BLOCK_AETHER_BLOCK: col = packF(0.3f, 0.74f, 0.82f); break;
-            case BLOCK_LAMP: col = packF(0.98f, 0.84f, 0.52f); break;
-            case BLOCK_BEACON: col = packF(0.3f, 0.62f, 0.72f); break;
-            case BLOCK_SANDSTONE: col = packF(0.76f, 0.58f, 0.4f); break;
-            case BLOCK_GRAVEL: col = packF(0.46f, 0.44f, 0.44f); break;
-            case BLOCK_DEEPSTONE: col = packF(0.26f, 0.28f, 0.38f); break;
-            case BLOCK_CACTUS: col = packF(0.24f, 0.54f, 0.34f); break;
-            default: break;
-        }
-        emitRotatedCube(viewProj, parent, 0, 0.1f, 0, 0.26f, 0.26f, 0.26f, 0.15f, 0.3f, 0.1f, col, eye, 10.0f, 70.0f, fog, 1.0f);
+        // Couleur du cube tenu : couleur moyenne réelle de la tuile supérieure, teintée par biome.
+        const BlockDef& bd = blockDef(itemDef(it).placeBlock);
+        Vec3 c = tileAvg_[bd.top & 63] * 1.34f + Vec3{0.05f, 0.05f, 0.05f};
+        Biome fallbackBiome = Biome::Foret;
+        if (v.world) fallbackBiome = v.world->loadedBiomeAt(int(std::floor(eye.x)), int(std::floor(eye.z)));
+        BiomeColors bc = biomeColorsFor(fallbackBiome);
+        if (bd.top == TILE_GRASS_TOP || bd.top == TILE_MOSS_TOP) c = vmul(c, bc.grass);
+        else if (bd.top == TILE_LEAVES) c = vmul(c, bc.foliage);
+        col = packF(clampf(c.x, 0.05f, 1.0f), clampf(c.y, 0.05f, 1.0f), clampf(c.z, 0.05f, 1.0f));
+        emitRotatedCube(viewProj, parent, 0, 0.05f, 0, 0.122f, 0.122f, 0.122f, 0.2f, 0.35f, 0.12f, col, eye, 10.0f, 70.0f, fog, 1.0f);
     } else {
         // Avant-bras et main stylisés
         emitRotatedCube(viewProj, parent, 0, 0.0f, 0.12f, 0.16f, 0.16f, 0.46f, 0.35f, 0.1f, 0.1f, packF(0.32f, 0.5f, 0.52f), eye, 10.0f, 70.0f, fog, 1.0f);
@@ -1008,7 +1265,7 @@ void Renderer::renderWorld(const ViewState& view) {
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     ViewState v = view;
     v.cam.aspect = float(fbW_) / float(std::max(1, fbH_));
-    Mat4 proj = perspective(v.cam.fovDeg * DEG, v.cam.aspect, 0.08f, std::max(140.0f, v.fogEnd + 30.0f));
+    Mat4 proj = perspective(v.cam.fovDeg * DEG, v.cam.aspect, 0.08f, std::max(220.0f, v.fogEnd * 1.45f + 24.0f));
     Mat4 viewM = lookAt(v.cam.eye, v.cam.eye + v.cam.forward(), Vec3{0, 1, 0});
     Mat4 viewProj = proj * viewM;
 
@@ -1019,6 +1276,7 @@ void Renderer::renderWorld(const ViewState& view) {
         }
     };
     prune(solidMeshes_); prune(waterMeshes_);
+    rebuildFarTerrain(v);
 
     glViewport(0, 0, fbW_, fbH_);
     glDisable(GL_SCISSOR_TEST);
@@ -1032,6 +1290,7 @@ void Renderer::renderWorld(const ViewState& view) {
     glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthMask(GL_TRUE);
     glEnable(GL_CULL_FACE); glCullFace(GL_BACK); glFrontFace(GL_CCW);
     glDisable(GL_BLEND);
+    drawFarTerrain(v, viewProj, false);
     drawChunks(v, viewProj, false);
     // Entités
     glDisable(GL_CULL_FACE);
@@ -1045,6 +1304,7 @@ void Renderer::renderWorld(const ViewState& view) {
     glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_FALSE);
     glDisable(GL_CULL_FACE);
+    drawFarTerrain(v, viewProj, true);
     drawChunks(v, viewProj, true);
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);

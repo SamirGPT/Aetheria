@@ -39,6 +39,10 @@ static const std::array<ItemDef, ITEM_COUNT> kItems = {{
     {"Baie de Sève", ITEM_BERRY, BLOCK_AIR, 4, 25, 64},
     {"Viande de Trotteur", ITEM_MEAT, BLOCK_AIR, 10, 0, 64},
     {"Champignon-Lune", ITEM_MUSHROOM, BLOCK_AIR, 3, 5, 64},
+    {"Bois de Sapin", 41, BLOCK_SPRUCE_LOG, 0, 0, 64},
+    {"Bois de Cerisier", 42, BLOCK_CHERRY_LOG, 0, 0, 64},
+    {"Bois d'Acacia", 43, BLOCK_ACACIA_LOG, 0, 0, 64},
+    {"Bois de Palétuvier", 44, BLOCK_MANGROVE_LOG, 0, 0, 64},
 }};
 
 const ItemDef& itemDef(uint16_t id) {

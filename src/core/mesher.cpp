@@ -5,6 +5,8 @@
 namespace aetheria {
 namespace {
 
+static inline int fdiv16(int v) { return v >= 0 ? (v >> 4) : -(((-v) + 15) >> 4); }
+
 struct MeshView {
     Chunk* nb[3][3]{};
     int ccx = 0, ccz = 0;
@@ -15,34 +17,40 @@ struct MeshView {
             for (int dx = -1; dx <= 1; ++dx)
                 nb[dz + 1][dx + 1] = w.getChunk(c.cx + dx, c.cz + dz);
     }
+    inline const Chunk* chunkFor(int x, int z) const {
+        int cx = fdiv16(x), cz = fdiv16(z);
+        int nx = cx - ccx + 1, nz = cz - ccz + 1;
+        if (unsigned(nx) > 2u || unsigned(nz) > 2u) return nullptr;
+        return nb[nz][nx];
+    }
     inline uint8_t block(int x, int y, int z) const {
         if (y < 0) return BLOCK_BEDROCK;
         if (y >= WORLD_H) return BLOCK_AIR;
-        int cx = floorDiv(x, CHUNK_W), cz = floorDiv(z, CHUNK_W);
-        int dx = cx - ccx + 1, dz = cz - ccz + 1;
-        if (dx < 0 || dx > 2 || dz < 0 || dz > 2) return BLOCK_AIR;
-        Chunk* c = nb[dz][dx];
+        int cx = fdiv16(x), cz = fdiv16(z);
+        int nx = cx - ccx + 1, nz = cz - ccz + 1;
+        if (unsigned(nx) > 2u || unsigned(nz) > 2u) return BLOCK_AIR;
+        const Chunk* c = nb[nz][nx];
         if (!c) return BLOCK_AIR;
-        return c->blocks[c->idx(x - cx * CHUNK_W, y, z - cz * CHUNK_W)];
+        return c->blocks[c->idx(x - (cx << 4), y, z - (cz << 4))];
     }
     inline uint8_t sky(int x, int y, int z) const {
         if (y < 0) return 0;
         if (y >= WORLD_H) return 15;
-        int cx = floorDiv(x, CHUNK_W), cz = floorDiv(z, CHUNK_W);
-        int dx = cx - ccx + 1, dz = cz - ccz + 1;
-        if (dx < 0 || dx > 2 || dz < 0 || dz > 2) return 15;
-        Chunk* c = nb[dz][dx];
+        int cx = fdiv16(x), cz = fdiv16(z);
+        int nx = cx - ccx + 1, nz = cz - ccz + 1;
+        if (unsigned(nx) > 2u || unsigned(nz) > 2u) return 15;
+        const Chunk* c = nb[nz][nx];
         if (!c) return 15;
-        return c->sky[c->idx(x - cx * CHUNK_W, y, z - cz * CHUNK_W)];
+        return c->sky[c->idx(x - (cx << 4), y, z - (cz << 4))];
     }
     inline uint8_t blk(int x, int y, int z) const {
         if (y < 0 || y >= WORLD_H) return 0;
-        int cx = floorDiv(x, CHUNK_W), cz = floorDiv(z, CHUNK_W);
-        int dx = cx - ccx + 1, dz = cz - ccz + 1;
-        if (dx < 0 || dx > 2 || dz < 0 || dz > 2) return 0;
-        Chunk* c = nb[dz][dx];
+        int cx = fdiv16(x), cz = fdiv16(z);
+        int nx = cx - ccx + 1, nz = cz - ccz + 1;
+        if (unsigned(nx) > 2u || unsigned(nz) > 2u) return 0;
+        const Chunk* c = nb[nz][nx];
         if (!c) return 0;
-        return c->blk[c->idx(x - cx * CHUNK_W, y, z - cz * CHUNK_W)];
+        return c->blk[c->idx(x - (cx << 4), y, z - (cz << 4))];
     }
     inline bool opaque(int x, int y, int z) const { return blockDef(block(x, y, z)).opaque; }
 };
@@ -91,7 +99,7 @@ inline void pushQuad(std::vector<Vertex>& out, const Vertex v[4], bool flip) {
 
 inline bool shouldDrawFace(uint8_t self, uint8_t other, bool selfWater) {
     if (selfWater) {
-        if (other == BLOCK_WATER || blockOpaque(other)) return false;
+        if (other == BLOCK_WATER || blockOpaque(other) || other == BLOCK_ICE) return false;
         return true;
     }
     if (blockOpaque(other)) return false;
@@ -99,12 +107,52 @@ inline bool shouldDrawFace(uint8_t self, uint8_t other, bool selfWater) {
     return true;
 }
 
+// Couleur procédurale d'un bloc selon le biome de sa colonne.
+inline void blockTint(uint8_t id, int faceY, const BiomeColors& bc, Vec3& tint, bool& tinted) {
+    tinted = true;
+    switch (id) {
+        case BLOCK_GRASS: tint = bc.grass; break;
+        case BLOCK_MOSS_BLOCK: tint = bc.grass * 0.92f; break;
+        case BLOCK_LEAVES: tint = bc.foliage; break;
+        case BLOCK_WATER: tint = bc.water; break;
+        case BLOCK_TALLGRASS: case BLOCK_FERN: case BLOCK_REED: case BLOCK_VINE:
+            tint = bc.grass * 0.88f + bc.foliage * 0.12f; break;
+        case BLOCK_MOSS_CARPET: tint = bc.grass; break;
+        case BLOCK_KELP: tint = bc.foliage * 0.85f + Vec3{0.05f, 0.12f, 0.06f}; break;
+        default:
+            (void)faceY;
+            tint = {1.0f, 1.0f, 1.0f}; tinted = false; break;
+    }
+}
+
 } // namespace
 
 void rebuildChunkMesh(World& world, Chunk& chunk) {
     MeshView view; view.init(world, chunk);
     chunk.solidMesh.clear(); chunk.waterMesh.clear();
-    chunk.solidMesh.reserve(16384); chunk.waterMesh.reserve(2048);
+    chunk.solidMesh.reserve(12288); chunk.waterMesh.reserve(1536);
+
+    // Teintes de biome par colonne du chunk.
+    BiomeColors colTint[CHUNK_W][CHUNK_W];
+    for (int lz = 0; lz < CHUNK_W; ++lz)
+        for (int lx = 0; lx < CHUNK_W; ++lx)
+            colTint[lz][lx] = biomeColorsFor(Biome(chunk.biomes[chunk.colIdx(lx, lz)]));
+    // Feuillage : teinte lissée sur les colonnes voisines pour éviter les cubes verts isolés
+    // dans une canopée d'une autre essence (arbres à cheval sur deux biomes).
+    {
+        Vec3 fol[CHUNK_W][CHUNK_W];
+        for (int lz = 0; lz < CHUNK_W; ++lz) for (int lx = 0; lx < CHUNK_W; ++lx) {
+            Vec3 sum{0, 0, 0}; float wsum = 0.0f;
+            for (int dz = -2; dz <= 2; ++dz) for (int dx = -2; dx <= 2; ++dx) {
+                int nx = std::clamp(lx + dx, 0, CHUNK_W - 1), nz = std::clamp(lz + dz, 0, CHUNK_W - 1);
+                float w = 1.0f / float(1 + std::abs(dx) + std::abs(dz));
+                Vec3 f = colTint[nz][nx].foliage;
+                sum = sum + f * w; wsum += w;
+            }
+            fol[lz][lx] = sum * (1.0f / wsum);
+        }
+        for (int lz = 0; lz < CHUNK_W; ++lz) for (int lx = 0; lx < CHUNK_W; ++lx) colTint[lz][lx].foliage = fol[lz][lx];
+    }
 
     const int baseX = chunk.cx * CHUNK_W, baseZ = chunk.cz * CHUNK_W;
     auto smoothLight = [&](int fx, int fy, int fz, int t1x, int t1y, int t1z, int t2x, int t2y, int t2z, float& outSky, float& outBlk) {
@@ -122,21 +170,37 @@ void rebuildChunkMesh(World& world, Chunk& chunk) {
         else { outSky = float(skySum) / float(cnt * 15); outBlk = float(blkSum) / float(cnt * 15); }
     };
 
-    for (int y = 0; y < WORLD_H; ++y) {
+    const int maxY = std::clamp(chunk.maxY, 0, WORLD_H - 1);
+    for (int y = 0; y <= maxY; ++y) {
         for (int z = 0; z < CHUNK_W; ++z) {
             for (int x = 0; x < CHUNK_W; ++x) {
                 uint8_t id = chunk.blocks[chunk.idx(x, y, z)];
                 if (id == BLOCK_AIR) continue;
                 const BlockDef& def = blockDef(id);
+                const BiomeColors& bc = colTint[z][x];
                 int wx = baseX + x, wz = baseZ + z;
 
                 if (def.plant) {
-                    float u0, v0, u1, v1; tileUV(def.side, u0, v0, u1, v1);
                     float sky = view.sky(wx, y, wz) / 15.0f;
                     float blk = view.blk(wx, y, wz) / 15.0f;
-                    float shade = 0.92f;
-                    if (y > 0 && blockOpaque(view.block(wx, y - 1, wz))) { shade = 1.0f; }
-                    // Deux plans croisés, chacun dans les deux sens (pas de face arrière visible).
+                    float shade = 0.94f;
+                    if (y > 0 && blockOpaque(view.block(wx, y - 1, wz))) shade = 1.0f;
+                    Vec3 tint{1, 1, 1}; bool tinted = false;
+                    blockTint(id, 0, bc, tint, tinted);
+                    if (!tinted) tint = {1, 1, 1};
+                    if (id == BLOCK_LILY) {
+                        // Nénuphar : quad plat posé à la surface de l'eau.
+                        float u0, v0, u1, v1; tileUV(def.side, u0, v0, u1, v1);
+                        Vertex q[4] = {
+                            {wx + 0.06f, y + 0.04f, wz + 0.94f, u0, v1, 1.0f, sky, blk, 1, 1, 1},
+                            {wx + 0.94f, y + 0.04f, wz + 0.94f, u1, v1, 1.0f, sky, blk, 1, 1, 1},
+                            {wx + 0.94f, y + 0.04f, wz + 0.06f, u1, v0, 1.0f, sky, blk, 1, 1, 1},
+                            {wx + 0.06f, y + 0.04f, wz + 0.06f, u0, v0, 1.0f, sky, blk, 1, 1, 1},
+                        };
+                        pushQuad(chunk.solidMesh, q, false);
+                        continue;
+                    }
+                    float u0, v0, u1, v1; tileUV(def.side, u0, v0, u1, v1);
                     const float ax = 0.08f, bx = 0.92f;
                     struct Cross { float x0, z0, x1, z1; };
                     Cross crosses[2] = {{ax, ax, bx, bx}, {bx, ax, ax, bx}};
@@ -144,7 +208,7 @@ void rebuildChunkMesh(World& world, Chunk& chunk) {
                         for (int side = 0; side < 2; ++side) {
                             Vertex q[4];
                             auto setv = [&](int i, float px, float py, float pz, float uu, float vv) {
-                                q[i] = {px, py, pz, uu, vv, shade, sky, blk};
+                                q[i] = {px, py, pz, uu, vv, shade, sky, blk, tint.x, tint.y, tint.z};
                             };
                             if (side == 0) {
                                 setv(0, wx + cr.x0, float(y), wz + cr.z0, u0, v1);
@@ -171,10 +235,11 @@ void rebuildChunkMesh(World& world, Chunk& chunk) {
                     if (!shouldDrawFace(id, other, isWater)) continue;
                     uint8_t tile = (fd.ny > 0) ? def.top : (fd.ny < 0 ? def.bottom : def.side);
                     float u0, v0, u1, v1; tileUV(tile, u0, v0, u1, v1);
+                    Vec3 tint{1, 1, 1}; bool tinted = false;
+                    blockTint(id, fd.ny, bc, tint, tinted);
                     Vertex q[4]; int ao[4];
                     for (int i = 0; i < 4; ++i) {
                         const float* cpos = fd.corner[i];
-                        // directions tangentes pour l'occlusion ambiante
                         int t1[3] = {0, 0, 0}, t2[3] = {0, 0, 0};
                         int axes[2];
                         if (fd.nx != 0) { axes[0] = 1; axes[1] = 2; }
@@ -190,7 +255,7 @@ void rebuildChunkMesh(World& world, Chunk& chunk) {
                         bool cr = view.opaque(fx + t1[0] + t2[0], fy + t1[1] + t2[1], fz + t1[2] + t2[2]);
                         int level = (s1 && s2) ? 0 : 3 - (int(s1) + int(s2) + int(cr));
                         ao[i] = level;
-                        float aoShade = (level == 0 ? 0.48f : (level == 1 ? 0.65f : (level == 2 ? 0.83f : 1.0f)));
+                        float aoShade = (level == 0 ? 0.46f : (level == 1 ? 0.64f : (level == 2 ? 0.83f : 1.0f)));
                         float sky, blk;
                         smoothLight(fx, fy, fz, t1[0], t1[1], t1[2], t2[0], t2[1], t2[2], sky, blk);
                         const float* uv = kFaceUV[f][i];
@@ -199,6 +264,7 @@ void rebuildChunkMesh(World& world, Chunk& chunk) {
                         q[i].v = uv[1] == 0.0f ? v0 : v1;
                         q[i].shade = fd.shade * aoShade;
                         q[i].sky = sky; q[i].blk = blk;
+                        q[i].r = tint.x; q[i].g = tint.y; q[i].b = tint.z;
                     }
                     bool flip = (ao[0] + ao[2]) < (ao[1] + ao[3]);
                     pushQuad(isWater ? chunk.waterMesh : chunk.solidMesh, q, flip);

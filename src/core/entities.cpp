@@ -13,6 +13,9 @@ float entityHalfWidth(uint8_t type) {
         case CR_RODEUR: return 0.48f;
         case CR_VOLANCIEL: return 0.62f;
         case CR_DROP: return 0.2f;
+        case CR_LIEVRE: return 0.26f;
+        case CR_CERF: return 0.50f;
+        case CR_PAPILLON: return 0.16f;
         default: return 0.4f;
     }
 }
@@ -23,6 +26,9 @@ float entityHeight(uint8_t type) {
         case CR_RODEUR: return 1.85f;
         case CR_VOLANCIEL: return 1.25f;
         case CR_DROP: return 0.36f;
+        case CR_LIEVRE: return 0.66f;
+        case CR_CERF: return 2.05f;
+        case CR_PAPILLON: return 0.36f;
         default: return 1.0f;
     }
 }
@@ -32,6 +38,9 @@ const char* creatureName(uint8_t type) {
         case CR_LUMIBICHE: return "Lumibiche";
         case CR_RODEUR: return "Rôdeur d'Ombre";
         case CR_VOLANCIEL: return "Volanciel";
+        case CR_LIEVRE: return "Lièvre d'Éther";
+        case CR_CERF: return "Cerf des Brumes";
+        case CR_PAPILLON: return "Papillon de Sève";
         default: return "Objet";
     }
 }
@@ -102,6 +111,9 @@ void EntityManager::spawnCreature(uint8_t type, const Vec3& pos) {
         case CR_LUMIBICHE: e.health = e.maxHealth = 5; break;
         case CR_RODEUR: e.health = e.maxHealth = 20; e.hostile = true; break;
         case CR_VOLANCIEL: e.health = e.maxHealth = 14; e.hostile = true; break;
+        case CR_LIEVRE: e.health = e.maxHealth = 6; break;
+        case CR_CERF: e.health = e.maxHealth = 22; break;
+        case CR_PAPILLON: e.health = e.maxHealth = 1; break;
         default: e.health = e.maxHealth = 1; break;
     }
     entities_.push_back(e);
@@ -127,7 +139,10 @@ int EntityManager::countHostiles() const {
     int n = 0; for (auto& e : entities_) if (e.hostile) ++n; return n;
 }
 int EntityManager::countPassives() const {
-    int n = 0; for (auto& e : entities_) if (e.type == CR_TROTTER || e.type == CR_LUMIBICHE) ++n; return n;
+    int n = 0;
+    for (auto& e : entities_)
+        if (e.type == CR_TROTTER || e.type == CR_LUMIBICHE || e.type == CR_LIEVRE || e.type == CR_CERF) ++n;
+    return n;
 }
 
 bool EntityManager::hitEntity(int index, float damage, const Vec3& dir, const Vec3& attackerPos) {
@@ -137,13 +152,16 @@ bool EntityManager::hitEntity(int index, float damage, const Vec3& dir, const Ve
     e.health -= damage;
     e.hurtTimer = 0.3f;
     Vec3 d = normalize(Vec3{dir.x, 0.0f, dir.z});
-    if (e.type == CR_LUMIBICHE || e.type == CR_VOLANCIEL) {
+    if (e.type == CR_LUMIBICHE || e.type == CR_VOLANCIEL || e.type == CR_PAPILLON) {
         e.vel += d * 4.0f; e.vel.y += 1.5f;
     } else {
         e.vel.x += d.x * 3.6f; e.vel.z += d.z * 3.6f; e.vel.y = std::max(e.vel.y, 3.0f);
         e.onGround = false;
     }
     if (e.type == CR_TROTTER) e.fleeTimer = 5.0f;
+    if (e.type == CR_LIEVRE) e.fleeTimer = 6.0f;
+    if (e.type == CR_CERF) e.fleeTimer = 4.5f;
+    if (e.type == CR_PAPILLON) e.fleeTimer = 2.5f;
     Vec3 toAtk = attackerPos - e.pos;
     if (e.hostile) { e.aiTimer = 0; e.state = 1; if (lengthSq(toAtk) < 0.01f) e.wanderAngle = rnd01() * 6.28f; }
     return true;
@@ -228,6 +246,76 @@ void EntityManager::update(const EntityContext& ctx, const EntityEvents& ev, flo
             if (e.onGround && speed > 0.1f) e.phase += speed * dt * 2.6f;
             else if (!e.onGround) e.phase += dt * 1.5f;
             if (distP > 84.0f || e.pos.y < -5.0f) remove = true;
+        }
+        // ---------------------------------------------------------------- Lièvre d'Éther & Cerf des Brumes
+        else if (e.type == CR_LIEVRE || e.type == CR_CERF) {
+            const bool deer = (e.type == CR_CERF);
+            const float fleeSpd = deer ? 3.7f : 5.0f, walkSpd = deer ? 1.0f : 1.45f;
+            const float startleR = deer ? 2.6f : 3.4f;
+            float speed = 0.0f, dirX = 0.0f, dirZ = 0.0f;
+            if (e.fleeTimer > 0.0f) {
+                e.fleeTimer -= dt;
+                float l = std::sqrt(toPlayer.x * toPlayer.x + toPlayer.z * toPlayer.z);
+                if (l > 0.05f) { dirX = -toPlayer.x / l; dirZ = -toPlayer.z / l; }
+                else { dirX = std::cos(e.wanderAngle); dirZ = std::sin(e.wanderAngle); }
+                speed = fleeSpd; e.state = 2;
+            } else {
+                if (distP < startleR && distP > 0.01f && e.age > 1.2f) e.fleeTimer = deer ? 3.4f : 2.8f;
+                if (e.aiTimer <= 0.0f) {
+                    e.aiTimer = deer ? (2.4f + rnd01() * 3.6f) : (1.1f + rnd01() * 2.4f);
+                    e.wanderAngle = rnd01() * 6.2831853f;
+                    e.state = (e.id % 3u == 0u) ? 3 : 0;
+                }
+                e.aiTimer -= dt;
+                if (e.state == 0) { dirX = std::cos(e.wanderAngle); dirZ = std::sin(e.wanderAngle); speed = walkSpd; }
+            }
+            e.vel.x = dirX * speed; e.vel.z = dirZ * speed;
+            e.vel.y -= 24.0f * dt;
+            // Le lièvre bondit par petits sauts ; le cerf trotte et saute les obstacles.
+            if (e.type == CR_LIEVRE && speed > 0.1f && e.onGround && rnd01() < dt * (e.fleeTimer > 0.0f ? 5.5f : 1.9f))
+                e.vel.y = e.fleeTimer > 0.0f ? 6.4f : 4.2f;
+            if (speed > 0.1f) e.yaw = std::atan2(-dirX, -dirZ);
+            MoveOut m = moveBox(w, e.pos, e.vel, hw, hh, dt);
+            e.onGround = m.onGround; e.inWater = m.inWater;
+            if ((m.hitX || m.hitZ) && (e.onGround || e.inWater)) {
+                e.vel.y = e.inWater ? 5.4f : (deer ? 7.6f : 6.2f);
+                if (e.state == 0) e.aiTimer = 0.0f;
+            }
+            if (m.inWater) e.vel.y = std::max(e.vel.y, 3.8f);
+            if (e.onGround && speed > 0.1f) e.phase += speed * dt * (deer ? 1.6f : 2.8f);
+            else if (!e.onGround) e.phase += dt * 1.2f;
+            if (distP > 84.0f || e.pos.y < -5.0f) remove = true;
+        }
+        // ---------------------------------------------------------------- Papillon de Sève
+        else if (e.type == CR_PAPILLON) {
+            e.phase += dt * 17.0f;
+            Vec3 fromHome = e.pos - e.home;
+            Vec3 desired{0, 0, 0};
+            if (distP < 2.2f && !ctx.playerDead) {
+                Vec3 away = normalize(e.pos - ctx.playerFeet + Vec3{0, 0.6f, 0});
+                desired = away * 2.6f; desired.y = 1.8f;
+            } else {
+                if (e.aiTimer <= 0.0f) { e.aiTimer = 0.5f + rnd01() * 1.3f; e.wanderAngle += (rnd01() - 0.5f) * 5.0f; }
+                e.aiTimer -= dt;
+                desired.x = std::cos(e.wanderAngle) * 1.1f + std::cos(e.age * 5.3f + float(e.id)) * 0.55f;
+                desired.z = std::sin(e.wanderAngle) * 1.1f + std::sin(e.age * 4.7f + float(e.id)) * 0.55f;
+                desired.y = std::sin(e.age * 6.1f + float(e.id) * 1.7f) * 0.9f;
+                float hl = std::sqrt(fromHome.x * fromHome.x + fromHome.z * fromHome.z);
+                if (hl > 7.0f) { desired.x -= fromHome.x / hl * 2.4f; desired.z -= fromHome.z / hl * 2.4f; }
+            }
+            float k = 1.0f - std::exp(-3.2f * dt);
+            e.vel.x += (desired.x - e.vel.x) * k;
+            e.vel.y += (desired.y - e.vel.y) * k;
+            e.vel.z += (desired.z - e.vel.z) * k;
+            e.pos += e.vel * dt;
+            float g = groundBelow(w, e.pos, hw);
+            float minY = g + 0.55f, maxY = g + 3.6f;
+            if (e.pos.y < minY) { e.pos.y = minY; e.vel.y = std::fabs(e.vel.y) + 0.4f; }
+            if (e.pos.y > maxY) { e.pos.y = maxY; e.vel.y = -std::fabs(e.vel.y) * 0.5f; }
+            int bx = int(std::floor(e.pos.x)), by = int(std::floor(e.pos.y + 0.3f)), bz = int(std::floor(e.pos.z));
+            if (blockSolid(w.getBlock(bx, by, bz))) e.vel.y = -1.0f;
+            e.yaw = std::atan2(-e.vel.x, -e.vel.z);
+            if (distP > 46.0f || e.pos.y < -5.0f) remove = true;
         }
         // ---------------------------------------------------------------- Lumibiche
         else if (e.type == CR_LUMIBICHE) {
@@ -403,6 +491,17 @@ void EntityManager::update(const EntityContext& ctx, const EntityEvents& ev, flo
                     if (rnd01() < 0.8f) dropLoot(ITEM_SHADOW_SHARD, 1 + (rnd01() < 0.3f ? 1 : 0), dropPos);
                     if (rnd01() < 0.45f) dropLoot(ITEM_LUMEN_DUST, 1, dropPos);
                     break;
+                case CR_LIEVRE:
+                    dropLoot(ITEM_MEAT, 1 + (rnd01() < 0.2f ? 1 : 0), dropPos);
+                    if (rnd01() < 0.35f) dropLoot(ITEM_FIBER, 1, dropPos);
+                    break;
+                case CR_CERF:
+                    dropLoot(ITEM_MEAT, 2 + (rnd01() < 0.5f ? 1 : 0), dropPos);
+                    if (rnd01() < 0.6f) dropLoot(ITEM_FIBER, 1 + (rnd01() < 0.3f ? 1 : 0), dropPos);
+                    break;
+                case CR_PAPILLON:
+                    if (rnd01() < 0.3f) dropLoot(ITEM_LUMEN_DUST, 1, dropPos);
+                    break;
                 default: break;
             }
             ev.sound(SND_MOB_HURT, 0.55f, e.type == CR_RODEUR ? 0.7f : 1.15f, e.pos);
@@ -430,8 +529,9 @@ int EntityManager::spawnAttempt(const EntityContext& ctx) {
     if (!ctx.world) return 0;
     World& w = *ctx.world;
     int nPass = countPassives(), nHost = countHostiles();
-    if (nPass >= 7 && nHost >= 5) return 0;
-    if (entities_.size() > 40) return 0;
+    int nPap = countType(CR_PAPILLON);
+    if (nPass >= 8 && nHost >= 5) return 0;
+    if (entities_.size() > 48) return 0;
     float ang = rnd01() * 6.2831853f;
     float radius = 13.0f + rnd01() * 17.0f;
     int px = int(std::floor(ctx.playerFeet.x + std::cos(ang) * radius));
@@ -464,19 +564,40 @@ int EntityManager::spawnAttempt(const EntityContext& ctx) {
         }
     }
 
-    // --- passifs ---
-    if (nPass < 7) {
-        if (biome == Biome::Foret && rnd01() < 0.55f) {
+    // --- passifs (faune propre à chaque biome) ---
+    const bool grass = (ground == BLOCK_GRASS || ground == BLOCK_PODZOL || ground == BLOCK_MOSS_BLOCK);
+    const bool flowerBiome = (biome == Biome::Cerisiers || biome == Biome::Jungle || biome == Biome::Plaines ||
+                              biome == Biome::Savane || biome == Biome::Foret || biome == Biome::Marais);
+    if (flowerBiome && nPap < 4 && rnd01() < (biome == Biome::Cerisiers ? 0.42f : 0.22f)) {
+        spawnCreature(CR_PAPILLON, Vec3{px + 0.5f, gy + 1.7f + rnd01() * 0.9f, pz + 0.5f});
+        return 1;
+    }
+    if (nPass < 8) {
+        const float roll = rnd01();
+        if (biome == Biome::Cerisiers || biome == Biome::Foret || biome == Biome::Taiga) {
+            if (grass && roll < 0.42f && countType(CR_CERF) < 3) { spawnCreature(CR_CERF, surf); return 1; }
+        }
+        if (biome == Biome::Foret && rnd01() < 0.50f && countType(CR_LUMIBICHE) < 4) {
             Vec3 pos{px + 0.5f, gy + 1.0f + 2.2f + rnd01() * 2.2f, pz + 0.5f};
             spawnCreature(CR_LUMIBICHE, pos);
             return 1;
         }
-        if ((biome == Biome::Plaines || biome == Biome::Foret) && ground == BLOCK_GRASS) {
+        if ((biome == Biome::Plaines || biome == Biome::Savane || biome == Biome::Toundra) && (grass || ground == BLOCK_SNOW) &&
+            roll < 0.55f && countType(CR_LIEVRE) < 4) {
+            spawnCreature(CR_LIEVRE, surf);
+            return 1;
+        }
+        if ((biome == Biome::Plaines || biome == Biome::Foret || biome == Biome::Savane) && ground == BLOCK_GRASS) {
             float chance = night ? 0.25f : 0.72f;
-            if (rnd01() < chance) {
+            if (rnd01() < chance && countType(CR_TROTTER) < 4) {
                 spawnCreature(CR_TROTTER, surf);
                 return 1;
             }
+        }
+        if ((biome == Biome::Marais || biome == Biome::Jungle) && rnd01() < 0.30f && countType(CR_LUMIBICHE) < 4) {
+            Vec3 pos{px + 0.5f, gy + 1.0f + 2.0f + rnd01() * 1.8f, pz + 0.5f};
+            spawnCreature(CR_LUMIBICHE, pos);
+            return 1;
         }
     }
     return 0;

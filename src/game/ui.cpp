@@ -33,7 +33,7 @@ static const uint32_t C_ICE = R(142, 190, 246);
 // ---------------------------------------------------------------------------
 void Game::buildView(ViewState& v) const {
     v = ViewState{};
-    v.world = &world_;
+    v.world = const_cast<World*>(&world_);
     v.cam.eye = pos_ + Vec3{0, 1.62f, 0};
     v.cam.yaw = yaw_; v.cam.pitch = pitch_;
     v.cam.fovDeg = fov_;
@@ -46,9 +46,24 @@ void Game::buildView(ViewState& v) const {
     float sunset = (1.0f - smoothstepf(0.0f, 0.30f, std::fabs(sunH))) * smoothstepf(-0.28f, 0.06f, sunH);
     fog = lerp(fog, Vec3{0.62f, 0.36f, 0.27f}, sunset * 0.42f);
     v.fogColor = fog;
-    float farDist = float(renderDist_) * 16.0f;
-    v.fogEnd = std::max(42.0f, farDist - 5.0f);
-    v.fogStart = v.fogEnd * 0.50f;
+    // Distance de rendu : chunks détaillés jusqu'à MAX_DETAIL_DIST, puis LOD lointain
+    // jusqu'à renderDist_ chunks (max 16). La brume est repoussée à l'horizon.
+    int nearR = std::min(renderDist_, MAX_DETAIL_DIST);
+    int farR = horizonLod_ ? std::min(MAX_RENDER_DIST, nearR + 8) : nearR;
+    v.nearRadiusChunks = nearR;
+    v.farRadiusChunks = farR;
+    float farDist = float(farR) * 16.0f;
+    v.fogEnd = std::max(84.0f, farDist + 8.0f);
+    v.fogStart = v.fogEnd * 0.76f;
+    // Légère brume colorée par le biome local (très discrète).
+    {
+        Biome lb = world_.loadedBiomeAt(int(std::floor(pos_.x)), int(std::floor(pos_.z)));
+        BiomeColors lbc = biomeColorsFor(lb);
+        Vec3 biomeFog = lbc.fog;
+        if (length(biomeFog) < 0.2f) biomeFog = Vec3{1, 1, 1};
+        Vec3 m = lerp(Vec3{1, 1, 1}, biomeFog, 0.16f * day);
+        v.fogColor = Vec3{fog.x * m.x, fog.y * m.y, fog.z * m.z};
+    }
     uint8_t eyeBlock = world_.getBlock(int(std::floor(v.cam.eye.x)), int(std::floor(v.cam.eye.y)), int(std::floor(v.cam.eye.z)));
     v.underwater = blockDef(eyeBlock).liquid;
     v.hasSelection = hit_.hit && state_ == GameState::Playing;
@@ -63,7 +78,7 @@ void Game::buildView(ViewState& v) const {
         d.feet = e.pos; d.yaw = e.yaw; d.type = e.type; d.phase = e.phase;
         d.scale = (e.type == CR_DROP) ? 1.15f : 1.0f;
         d.hurt = clampf(e.hurtTimer / 0.3f, 0.0f, 1.0f);
-        d.variant = e.item;
+        d.variant = (e.type == CR_PAPILLON) ? uint16_t(e.id % 4u) : e.item;
         d.color = (e.type == CR_DROP) ? itemDropColor(e.item) : 0;
         d.alpha = 1.0f;
         v.entities.push_back(d);
@@ -75,6 +90,7 @@ void Game::buildView(ViewState& v) const {
     v.healFlash = healFlash_;
     v.domeTime = worldTime_;
     v.drawBeacons = true;
+    v.ambienceFx = ambienceFx_;
     v.echoPulsePos = echoPulsePos_;
     v.echoPulse = echoPulse_;
     v.entityCountHint = int(entities_.entities().size());
@@ -89,9 +105,9 @@ void Game::renderBackdropScene() {
     v.cam.eye = {0, 0, 0};
     if (state_ == GameState::Worlds || state_ == GameState::WorldSeed) {
         v.timeOfDay = 0.845f; v.dayFactor = 0.06f; v.cam.yaw = 0.25f; v.cam.pitch = 0.24f; v.fogColor = {0.10f, 0.15f, 0.27f};
-    } else if (state_ == GameState::Title) {
-        // Heure dorée : dégradé chaud à l'horizon, bleu profond au zénith.
-        v.timeOfDay = 0.275f; v.dayFactor = 0.76f; v.cam.yaw = 0.42f; v.cam.pitch = 0.13f; v.fogColor = {0.72f, 0.70f, 0.80f};
+    } else if (state_ == GameState::Title || settingsReturn_ == GameState::Title) {
+        // Heure dorée : plein soleil levant, dégradé chaud à l'horizon et bleu profond au zénith.
+        v.timeOfDay = 0.262f; v.dayFactor = 0.72f; v.cam.yaw = -1.95f; v.cam.pitch = 0.10f; v.fogColor = {0.80f, 0.60f, 0.52f};
     } else {
         v.timeOfDay = 0.842f; v.dayFactor = 0.07f; v.cam.yaw = -0.62f; v.cam.pitch = 0.22f; v.fogColor = {0.10f, 0.14f, 0.25f};
     }
@@ -164,8 +180,12 @@ void Game::renderLoading() {
     char buf[224];
     std::snprintf(buf, sizeof(buf), "%d %%", int(std::round(pct * 100.0f)));
     text(buf, cx, py + 222, 1.35f, C_GOLD, 1);
-    std::snprintf(buf, sizeof(buf), "Graine %u  •  Distance de rendu : %d chunks", pendingSeed_, renderDist_);
-    text(buf, cx, py + 245, 1.0f, C_DIM, 1);
+    {
+        int nearR = std::min(renderDist_, MAX_DETAIL_DIST);
+        int farR = horizonLod_ ? std::min(MAX_RENDER_DIST, nearR + 8) : nearR;
+        std::snprintf(buf, sizeof(buf), "Graine %u  •  Rendu : %d chunks (détail %d + LOD jusqu'à %d)", pendingSeed_, renderDist_, nearR, farR);
+        text(buf, cx, py + 245, 0.98f, C_DIM, 1);
+    }
     // Astuce tournante (découpée sur deux lignes lisibles)
     static const char* tips[] = {
         "Posez deux Balises d'Écho puis Tissez-les (E) pour créer un dôme protecteur.",
@@ -174,8 +194,9 @@ void Game::renderLoading() {
         "La Sève se régénère dans un dôme d'Écho et alimente l'Élan entre balises.",
         "Le mode créatif offre le vol libre, la casse instantanée et l'artisanat gratuit.",
         "Les Lumibiches brillent dans les forêts d'Ambre : chassez-les pour leur Poussière.",
+        "Cerfs des Brumes et Lièvres d'Éther peuplent forêts et plaines : approchez-vous sans courir.",
     };
-    int ti = int(uiClock_ / 4.5f) % 6;
+    int ti = int(uiClock_ / 4.5f) % 7;
     rect(px + 28, py + 272, pw - 56, 80, R(6, 12, 20, 185));
     rect(px + 28, py + 272, 2.4f, 80, C_GOLD);
     text("Astuce", px + 42, py + 280, 1.02f, C_GOLD, 0);
@@ -225,6 +246,24 @@ void Game::render() {
             rect(0, 0, uiW_, uiH_, R(4, 8, 14, 145));
         }
         renderSettings();
+        renderer_.uiFlush();
+        return;
+    }
+    if (state_ == GameState::Atlas || state_ == GameState::Commands || state_ == GameState::Stats) {
+        if (settingsReturn_ == GameState::Paused) {
+            ViewState v; buildView(v);
+            renderer_.renderWorld(v);
+            renderer_.uiBegin(fbW_, fbH_);
+            renderHud();
+            rect(0, 0, uiW_, uiH_, R(4, 8, 14, 168));
+        } else {
+            renderBackdropScene();
+            renderer_.uiBegin(fbW_, fbH_);
+            rect(0, 0, uiW_, uiH_, R(4, 8, 14, 150));
+        }
+        if (state_ == GameState::Atlas) renderAtlas();
+        else if (state_ == GameState::Commands) renderCommands();
+        else renderStats();
         renderer_.uiFlush();
         return;
     }
@@ -658,24 +697,23 @@ void Game::renderTouchControls() {
 // ---------------------------------------------------------------------------
 void Game::renderPause() {
     const float W = uiW_, H = uiH_;
-    const float pw = 400, ph = 430, px = std::round(W * 0.5f - pw * 0.5f), py = std::round(H * 0.5f - ph * 0.5f);
+    const float pw = 476, ph = 388, px = std::round(W * 0.5f - pw * 0.5f), py = std::round(H * 0.5f - ph * 0.5f);
     drawPanel(px, py, pw, ph, C_GOLD);
-    icon(ICON_PAUSE, px + 24, py + 16, 36, C_GOLD);
-    text("PAUSE", px + 70, py + 18, 2.4f, C_GOLD, 0);
+    icon(ICON_PAUSE, px + 22, py + 12, 34, C_GOLD);
+    text("PAUSE", px + 64, py + 14, 2.3f, C_GOLD, 0);
     char sub[160];
-    std::snprintf(sub, sizeof(sub), "Aetheria — Sève & Échos • %d/6 biomes", discoveredBiomeCount());
-    text(sub, px + 72, py + 48, 0.96f, C_DIM, 0, pw - 96);
-    rect(px + 24, py + 68, pw - 48, 1, R(88, 122, 144, 180));
+    std::snprintf(sub, sizeof(sub), "Aetheria — Sève & Échos • %d/%d biomes", discoveredBiomeCount(), int(Biome::Count));
+    text(sub, px + 66, py + 44, 0.96f, C_DIM, 0, pw - 96);
+    rect(px + 22, py + 64, pw - 44, 1, R(88, 122, 144, 180));
     char b[200];
     std::snprintf(b, sizeof(b), "Jour %u • %s • Graine %u", dayCount_, phaseName(), world_.seed());
-    text(b, px + 26, py + 77, 0.96f, R(214, 226, 236, 242), 0, pw - 130);
+    text(b, px + 24, py + 72, 0.96f, R(214, 226, 236, 242), 0, pw - 130);
     if (saveFlash_ > 0.0f) {
         float a = clampf(saveFlash_ / 0.6f, 0, 1);
-        text("Sauvegardé", px + pw - 26, py + 77, 0.96f, withAlpha(C_GREEN, a), 2);
+        text("Sauvegardé", px + pw - 24, py + 72, 0.96f, withAlpha(C_GREEN, a), 2);
     }
     drawButtons(0);
-    text("Sauvegarde automatique en quittant vers le menu.", px + pw * 0.5f, py + ph - 48, 0.94f, R(170, 190, 208, 232), 1, pw - 44);
-    text("Astuce : l'Établi d'Écho débloque torches, lampes et balises.", px + pw * 0.5f, py + ph - 30, 0.92f, R(170, 190, 208, 232), 1, pw - 44);
+    text("Sauvegarde automatique en quittant vers le menu.", px + pw * 0.5f, py + ph - 40, 0.92f, R(170, 190, 208, 232), 1, pw - 40);
 }
 
 // ---------------------------------------------------------------------------
@@ -1032,43 +1070,52 @@ void Game::renderDead() {
 // ---------------------------------------------------------------------------
 void Game::renderSettings() {
     const float W = uiW_, H = uiH_;
-    const float pw = std::min(W - 32.0f, 680.0f), ph = 452;
+    const float pw = std::min(W - 24.0f, 720.0f), ph = 488;
     const float px = std::round(W * 0.5f - pw * 0.5f), py = std::round(H * 0.5f - ph * 0.5f);
     drawPanel(px, py, pw, ph, C_GOLD);
-    icon(ICON_GEAR, px + 24, py + 13, 32, C_GOLD);
-    text("PARAMÈTRES", px + 66, py + 15, 2.15f, C_GOLD, 0);
-    text("Chaque réglage est appliqué et conservé immédiatement.", px + 28, py + 46, 0.98f, C_DIM, 0, pw - 56);
-    rect(px + 26, py + 66, pw - 52, 1, R(88, 122, 144, 180));
-    const char* labels[5] = {"Champ de vision", "Distance de rendu", "Sensibilité tactile", "Sensibilité souris", "Contrôles tactiles"};
-    const char* helps[5] = {
+    icon(ICON_GEAR, px + 22, py + 10, 32, C_GOLD);
+    text("PARAMÈTRES", px + 64, py + 12, 2.15f, C_GOLD, 0);
+    text("Réglages essentiels et avancés — chaque modification est appliquée et conservée immédiatement.", px + 26, py + 43, 0.95f, C_DIM, 0, pw - 52);
+    rect(px + 26, py + 61, pw - 52, 1, R(88, 122, 144, 180));
+    const char* labels[8] = {
+        "Champ de vision", "Distance de rendu", "Sensibilité tactile", "Sensibilité souris",
+        "Contrôles tactiles", "Axe Y inversé", "Horizon lointain (LOD)", "Effets ambiants"
+    };
+    const char* helps[8] = {
         "55° étroit • 95° très large",
-        "2 = fluide • 8 = vue lointaine",
+        "2 à 16 chunks • LOD au-delà du détail",
         "Glisser à droite pour viser",
         "Souris et pavé tactile",
         "Joystick et boutons à l'écran",
+        "Inverse le regard vertical (souris, tactile, manette)",
+        "Prolonge le paysage jusqu'à l'horizon (montagnes, océans)",
+        "Lucioles nocturnes, pollen doré, aurores et étoiles filantes"
     };
-    char vals[5][48];
+    char vals[8][48];
     std::snprintf(vals[0], sizeof(vals[0]), "%.0f°", fov_);
     std::snprintf(vals[1], sizeof(vals[1]), "%d chunk%s", renderDist_, renderDist_ > 1 ? "s" : "");
     std::snprintf(vals[2], sizeof(vals[2]), "x %.2f", touchSens_);
     std::snprintf(vals[3], sizeof(vals[3]), "x %.2f", mouseSens_);
     std::snprintf(vals[4], sizeof(vals[4]), "%s", touchMode_ == 0 ? "Auto" : (touchMode_ == 1 ? "Toujours" : "Masqué"));
-    const float rowH = 52, y0 = py + 84;
-    for (int r = 0; r < 5; ++r) {
+    std::snprintf(vals[5], sizeof(vals[5]), "%s", invertY_ ? "Inversé" : "Normal");
+    std::snprintf(vals[6], sizeof(vals[6]), "%s", horizonLod_ ? "Activé" : "Désactivé");
+    std::snprintf(vals[7], sizeof(vals[7]), "%s", ambienceFx_ ? "Activés" : "Désactivés");
+    const float rowH = 43, y0 = py + 68;
+    for (int r = 0; r < 8; ++r) {
         float ry = y0 + r * rowH;
-        rect(px + 22, ry, pw - 44, 46, R(13, 26, 40, 175));
-        rect(px + 22, ry, 3.2f, 46, (r == 4 && touchMode_ != 2) ? C_GOLD : R(124, 234, 246, 140));
-        text(labels[r], px + 36, ry + 6.0f, 1.3f, C_TEXT, 0, 280);
-        text(helps[r], px + 36, ry + 25.0f, 0.96f, R(184, 202, 218, 238), 0, 280);
-        float vx = px + 322, vw = 140, vy = ry + 7.0f, vh = 32;
+        rect(px + 20, ry, pw - 40, 39, R(13, 26, 40, 175));
+        bool on = (r == 4 && touchMode_ != 2) || (r == 5 && invertY_) || (r == 6 && horizonLod_) || (r == 7 && ambienceFx_);
+        rect(px + 20, ry, 3.2f, 39, r >= 4 ? (on ? C_GOLD : R(124, 234, 246, 140)) : R(124, 234, 246, 140));
+        text(labels[r], px + 32, ry + 4.5f, 1.2f, C_TEXT, 0, 300);
+        text(helps[r], px + 32, ry + 21.0f, 0.86f, R(184, 202, 218, 238), 0, 304);
+        float vx = px + 340, vw = 128, vy = ry + 4.0f, vh = 31;
         rect(vx, vy, vw, vh, R(104, 150, 174, 235));
         rect(vx + 1.5f, vy + 1.5f, vw - 3, vh - 3, R(7, 14, 24, 242));
-        bool highlight = (r == 4) || (r == 0) || (r == 1) || (r == 2) || (r == 3);
-        text(vals[r], vx + vw * 0.5f, vy + vh * 0.5f - 5.0f * 1.26f + 1.0f, 1.26f, highlight ? C_GOLD : C_TEXT, 1, vw - 12);
+        text(vals[r], vx + vw * 0.5f, vy + vh * 0.5f - 5.0f * 1.16f + 1.0f, 1.16f, (r >= 4 && on) || r == 1 ? C_GOLD : C_TEXT, 1, vw - 12);
     }
+    text("Le LOD lointain n'ajoute que quelques milliers de sommets : la fluidité reste prioritaire.", px + pw * 0.5f, py + ph - 73, 0.86f, R(174, 194, 212, 235), 1, pw - 40);
     drawButtons(3);
     drawButtons(0);
-    text("Astuce : le mode Auto masque les contrôles après 8 s sans toucher.", px + pw * 0.5f, py + ph - 81, 0.92f, R(174, 194, 212, 235), 1, pw - 40);
 }
 
 // ---------------------------------------------------------------------------
@@ -1081,6 +1128,197 @@ static const char* phaseForTime(float t) {
     if (t >= 0.20f && t < 0.31f) return "Aube";
     if (t >= 0.69f && t < 0.82f) return "Crépuscule";
     return "Jour";
+}
+
+// ---------------------------------------------------------------------------
+// Atlas des biomes, Commandes & Statistiques (écrans annexes)
+// ---------------------------------------------------------------------------
+static const char* kBiomeDescriptions[12] = {
+    "Étendues turquoise, varechs et nénuphars.",
+    "Collines douces, hautes herbes, fleurs.",
+    "Grands arbres d'or et lumibiches.",
+    "Dunes, piliers de grès et cactus-lunes.",
+    "Sommets enneigés et cristaux d'Aether.",
+    "Basaltes brûlants et arbres calcinés.",
+    "Sapins sombres, podzol givré, brumes.",
+    "Herbes ocre, acacias et baobabs.",
+    "Eaux stagnantes, palétuviers, roseaux.",
+    "Cerisiers roses et clairières fleuries.",
+    "Géants tropicaux, lianes et champignons.",
+    "Neige, glace bleutée et silence blanc.",
+};
+
+void Game::renderAtlas() {
+    const float W = uiW_, H = uiH_;
+    const float pw = std::min(W - 24.0f, 900.0f), ph = 470;
+    const float px = std::round(W * 0.5f - pw * 0.5f), py = std::round(H * 0.5f - ph * 0.5f);
+    drawPanel(px, py, pw, ph, C_GREEN);
+    icon(ICON_EYE, px + 20, py + 10, 34, C_GREEN);
+    text("ATLAS DES BIOMES", px + 62, py + 11, 2.05f, C_GREEN, 0);
+    int disc = 0;
+    for (int i = 0; i < int(Biome::Count); ++i) if (discoveredBiomes_ & (1u << i)) ++disc;
+    char sub[224];
+    std::snprintf(sub, sizeof(sub), "%d / %d biomes découverts • %s", disc, int(Biome::Count),
+                  settingsReturn_ == GameState::Paused ? "Explorez Aetheria pour tous les révéler." : "Chaque monde mêle 12 biomes uniques.");
+    text(sub, px + 24, py + 44, 0.95f, C_DIM, 0, pw - 56);
+    rect(px + 22, py + 62, pw - 44, 1, R(88, 122, 144, 180));
+    const int cols = 3;
+    const float gap = 8, mx = 22, top = py + 72;
+    const float cardW = (pw - 2 * mx - gap * (cols - 1)) / cols;
+    const float cardH = 80, rowGap = 6;
+    auto tone = [](const Vec3& c, float m) {
+        return R(uint8_t(clampf(c.x * m, 0.0f, 1.0f) * 235.0f), uint8_t(clampf(c.y * m, 0.0f, 1.0f) * 235.0f), uint8_t(clampf(c.z * m, 0.0f, 1.0f) * 235.0f));
+    };
+    for (int i = 0; i < int(Biome::Count) && i < 12; ++i) {
+        int c = i % cols, r = i / cols;
+        float x = px + mx + c * (cardW + gap), y = top + r * (cardH + rowGap);
+        bool known = (discoveredBiomes_ & (1u << i)) != 0;
+        BiomeColors bc = biomeColorsFor(Biome(i));
+        uint32_t accent = tone(bc.grass, 0.95f);
+        rect(x + 2, y + 3, cardW, cardH, R(0, 0, 0, 80));
+        rect(x, y, cardW, cardH, known ? R(104, 146, 164, 228) : R(62, 88, 106, 195));
+        rectGrad(x + 1.5f, y + 1.5f, cardW - 3, cardH - 3, known ? R(18, 38, 54, 246) : R(12, 23, 35, 236), known ? R(9, 20, 32, 246) : R(7, 13, 22, 236));
+        rect(x + 1.5f, y + 1.5f, 4.0f, cardH - 3, accent);
+        // Nuancier vertical : herbe, feuillage, eau
+        float sx = x + 12, sy = y + 9, sw = 24, sh = cardH - 18;
+        rect(sx - 1.5f, sy - 1.5f, sw + 3, sh + 3, R(70, 98, 118, 220));
+        rect(sx, sy, sw, sh / 3.0f, tone(bc.grass, 0.82f));
+        rect(sx, sy + sh / 3.0f, sw, sh / 3.0f, tone(bc.foliage, 0.80f));
+        rect(sx, sy + sh * 2.0f / 3.0f, sw, sh / 3.0f, tone(bc.water, 0.72f));
+        float tx = x + 45;
+        text(biomeName(Biome(i)), tx, y + 7, 1.1f, known ? C_GOLD : R(224, 234, 242, 240), 0, cardW - 58);
+        char num[16];
+        std::snprintf(num, sizeof(num), "%02d", i + 1);
+        text(num, x + cardW - 9, y + 9, 0.82f, R(128, 152, 170, 220), 2);
+        text(kBiomeDescriptions[i], tx, y + 26.5f, 0.84f, R(196, 214, 228, 238), 0, cardW - 54);
+        renderer_.uiDisc((x + tx + 4) * uiScale_, (y + 56.5f) * uiScale_, 3.0f * uiScale_, known ? C_GREEN : R(110, 130, 148, 220));
+        text(known ? "Découvert" : "Inexploré", tx + 12, y + 51.5f, 0.82f, known ? C_GREEN : C_MUTED, 0, cardW - 70);
+    }
+    text("Chaque biome possède son climat, sa flore, ses créatures et ses ressources.", px + pw * 0.5f, py + ph - 22, 0.9f, R(170, 190, 208, 232), 1, pw - 44);
+    drawButtons(2);
+    drawButtons(3);
+}
+
+void Game::renderCommands() {
+    const float W = uiW_, H = uiH_;
+    const float pw = std::min(W - 24.0f, 860.0f), ph = 420;
+    const float px = std::round(W * 0.5f - pw * 0.5f), py = std::round(H * 0.5f - ph * 0.5f);
+    drawPanel(px, py, pw, ph, C_CYAN);
+    icon(ICON_BOOK, px + 20, py + 10, 34, C_CYAN);
+    text("COMMANDES", px + 62, py + 11, 2.05f, C_CYAN, 0);
+    text("Clavier, souris, tactile et manette — tout est pris en charge.", px + 24, py + 44, 0.95f, C_DIM, 0, pw - 56);
+    rect(px + 22, py + 62, pw - 44, 1, R(88, 122, 144, 180));
+    struct Block { const char* title; const char* lines[12]; int n; uint32_t accent; };
+    static const Block blocks[3] = {
+        {"Clavier & souris", {
+            "ZQSD / WASD — se déplacer",
+            "Souris — regarder autour de soi",
+            "Clic gauche — casser, attaquer",
+            "Clic droit ou F — poser, manger",
+            "E — tisser, Élan, interagir",
+            "1 à 9 — choisir l'objet tenu",
+            "Tab ou I — inventaire, artisanat",
+            "Maj — courir • Espace — sauter",
+            "Ctrl — descendre (vol créatif)",
+            "F3 — diagnostic • Échap — pause",
+        }, 10, C_GOLD},
+        {"Tactile", {
+            "Joystick gauche — se déplacer",
+            "Glisser à droite — viser",
+            "Casser / Attaquer — contexte",
+            "Poser — poser, manger, utiliser",
+            "Sauter — sauter, monter (créatif)",
+            "Tisser — dôme & Élan (contextuel)",
+            "Sac et Pause — en haut à droite",
+            "Réglages — distance de 2 à 16 chunks",
+        }, 8, C_CYAN},
+        {"Manette", {
+            "Stick gauche — se déplacer",
+            "Stick droit — regarder",
+            "A — sauter • B — poser, manger",
+            "X / Gâchette droite — attaquer, casser",
+            "Y — interagir, tisser",
+            "L1 / R1 — changer d'objet",
+            "Start — pause • Select — sac",
+            "Pause — Atlas, commandes, stats",
+        }, 8, C_GREEN},
+    };
+    const float mx = 22, cgap = 10;
+    const float colW = (pw - 2 * mx - 2 * cgap) / 3.0f;
+    const float top = py + 72;
+    for (int c = 0; c < 3; ++c) {
+        const Block& b = blocks[c];
+        float x = px + mx + c * (colW + cgap);
+        rect(x, top, colW, 27, R(18, 38, 54, 226));
+        rect(x, top, 3.4f, 27, b.accent);
+        text(b.title, x + 12, top + 6.5f, 1.1f, b.accent, 0, colW - 20);
+        for (int i = 0; i < b.n; ++i) {
+            float ly = top + 36 + i * 19.5f;
+            if ((i & 1) == 0) rect(x, ly - 2.5f, colW, 18.0f, R(8, 16, 27, 110));
+            text(b.lines[i], x + 9, ly, 0.9f, R(214, 228, 238, 242), 0, colW - 16);
+        }
+    }
+    const float ty = top + 36 + 10 * 19.5f + 12;
+    rect(px + mx, ty, pw - 2 * mx, 1, R(88, 122, 144, 160));
+    text("Conseils de survie", px + mx + 4, ty + 8, 1.06f, C_GOLD, 0);
+    static const char* tips[3] = {
+        "Posez deux Balises d'Écho puis Tissez (E / bouton Tisser) : le dôme repousse le froid et les rôdeurs.",
+        "Un toit ou une flamme proche protège du gel lunaire ; la Sève se régénère à l'intérieur d'un dôme.",
+        "Le mode créatif (menu Pause) offre le vol libre, la casse instantanée et l'artisanat gratuit.",
+    };
+    for (int i = 0; i < 3; ++i) {
+        float ly = ty + 26 + i * 17.5f;
+        renderer_.uiDisc((px + mx + 8) * uiScale_, (ly + 4.5f) * uiScale_, 2.6f * uiScale_, C_GOLD);
+        text(tips[i], px + mx + 18, ly, 0.86f, R(200, 218, 232, 240), 0, pw - 2 * mx - 26);
+    }
+    drawButtons(2);
+    drawButtons(3);
+}
+
+void Game::renderStats() {
+    const float W = uiW_, H = uiH_;
+    const float pw = std::min(W - 24.0f, 640.0f), ph = 468;
+    const float px = std::round(W * 0.5f - pw * 0.5f), py = std::round(H * 0.5f - ph * 0.5f);
+    drawPanel(px, py, pw, ph, C_GOLD);
+    icon(ICON_STAR, px + 20, py + 10, 34, C_GOLD);
+    text("STATISTIQUES", px + 62, py + 11, 2.05f, C_GOLD, 0);
+    const bool hasWorld = world_.seed() != 0 && world_.loadedChunkCount() > 0;
+    char sub[192];
+    if (hasWorld) std::snprintf(sub, sizeof(sub), "Monde %d • Graine %u • %s", currentSlot_, world_.seed(), phaseName());
+    else std::snprintf(sub, sizeof(sub), "%s", "Aucune partie chargée — lancez une partie pour suivre votre aventure.");
+    text(sub, px + 24, py + 44, 0.95f, C_DIM, 0, pw - 56);
+    rect(px + 22, py + 62, pw - 44, 1, R(88, 122, 144, 180));
+    char vals[12][64];
+    int secs = int(playTime_);
+    std::snprintf(vals[0], sizeof(vals[0]), "%02d:%02d:%02d", secs / 3600, (secs / 60) % 60, secs % 60);
+    std::snprintf(vals[1], sizeof(vals[1]), "Jour %u • %s", dayCount_, phaseName());
+    std::snprintf(vals[2], sizeof(vals[2]), "%u", world_.seed());
+    std::snprintf(vals[3], sizeof(vals[3]), "%d / %d", discoveredBiomeCount(), int(Biome::Count));
+    if (distanceWalked_ >= 1000.0f) std::snprintf(vals[4], sizeof(vals[4]), "%.2f km", distanceWalked_ / 1000.0f);
+    else std::snprintf(vals[4], sizeof(vals[4]), "%d m", int(distanceWalked_));
+    std::snprintf(vals[5], sizeof(vals[5]), "%u", blocksMined_);
+    std::snprintf(vals[6], sizeof(vals[6]), "%u", blocksPlaced_);
+    std::snprintf(vals[7], sizeof(vals[7]), "%u", mobsDefeated_);
+    std::snprintf(vals[8], sizeof(vals[8]), "%u", deaths_);
+    std::snprintf(vals[9], sizeof(vals[9]), "%d / %d", world_.loadedChunkCount(), world_.desiredChunkCount());
+    std::snprintf(vals[10], sizeof(vals[10]), "%d", int(entities_.entities().size()));
+    std::snprintf(vals[11], sizeof(vals[11]), "%u", entities_.totalSpawned());
+    static const char* labels[12] = {
+        "Temps de jeu", "Jour & phase", "Graine du monde", "Biomes découverts",
+        "Distance parcourue", "Blocs minés", "Blocs posés", "Créatures vaincues",
+        "Morts", "Chunks chargés", "Créatures actives", "Créatures apparues"
+    };
+    const float rowH = 28, y0 = py + 72;
+    for (int i = 0; i < 12; ++i) {
+        float ry = y0 + i * rowH;
+        rect(px + 22, ry, pw - 44, 25.5f, (i & 1) ? R(10, 20, 32, 150) : R(16, 31, 46, 170));
+        rect(px + 22, ry, 2.6f, 25.5f, (i == 3 || i == 7) ? C_GOLD : R(96, 140, 164, 170));
+        text(labels[i], px + 36, ry + 5.5f, 1.02f, R(202, 220, 234, 240), 0, pw - 240);
+        text(vals[i], px + pw - 36, ry + 5.0f, 1.06f, (i == 3 || i == 7) ? C_GOLD : C_TEXT, 2, 220);
+    }
+    text("Les compteurs de session repartent à chaque nouvelle partie ; la graine et le jour sont sauvegardés.", px + pw * 0.5f, py + ph - 20, 0.86f, R(170, 190, 208, 232), 1, pw - 40);
+    drawButtons(2);
+    drawButtons(3);
 }
 
 void Game::renderWorlds() {

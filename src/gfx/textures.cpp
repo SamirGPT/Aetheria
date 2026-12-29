@@ -84,11 +84,12 @@ void paintTile(Canvas& c, int ox, int oy, int tile) {
     case TILE_GRASS_TOP: {
         for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
             float n = rnd(x, y, 1) * 0.22f + rnd(x / 2, y / 2, 2) * 0.18f - 0.18f;
-            RGBA col = vary({52, 146, 88}, 1.0f + n);
+            // Base neutre et claire : la teinte de biome (biomeColorsFor) donne la couleur finale.
+            RGBA col = vary({214, 220, 204}, 1.0f + n);
             uint32_t h = hash32(x * 131 + y * 977 + 5) % 41;
-            if (h == 0) col = vary(col, 1.25f);
-            if (h == 1) col = vary(col, 0.78f);
-            if (h == 2) col = {150, 205, 120};
+            if (h == 0) col = vary(col, 1.22f);
+            if (h == 1) col = vary(col, 0.80f);
+            if (h == 2) col = {244, 248, 232};
             P(x, y, col);
         }
     } break;
@@ -98,7 +99,7 @@ void paintTile(Canvas& c, int ox, int oy, int tile) {
             for (int y = 0; y < 32; ++y) {
                 if (y < edge) {
                     float n = rnd(x, y, 1) * 0.3f - 0.12f;
-                    RGBA col = vary({52, 146, 88}, 1.0f + n);
+                    RGBA col = vary({214, 220, 204}, 1.0f + n);
                     if (y == edge - 1) col = vary(col, 0.72f);
                     P(x, y, col);
                 } else {
@@ -185,8 +186,9 @@ void paintTile(Canvas& c, int ox, int oy, int tile) {
     case TILE_WATER: {
         for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
             float w = std::sin((x + y * 0.5f) * 0.42f) * 0.5f + std::sin(x * 0.15f - y * 0.5f) * 0.5f;
-            RGBA col = vary({38, 116, 168}, 1.0f + w * 0.14f + rnd(x, y, 61) * 0.08f);
-            if (w > 0.78f) col = {96, 172, 214, 200};
+            // Eau neutre, profonde et peu bruitée, teintée par biome (turquoise, sombre, glacée...).
+            RGBA col = vary({96, 140, 186}, 1.0f + w * 0.07f + rnd(x, y, 61) * 0.05f);
+            if (w > 0.86f) col = {150, 192, 226, 200};
             col.a = 188;
             P(x, y, col);
         }
@@ -214,12 +216,14 @@ void paintTile(Canvas& c, int ox, int oy, int tile) {
     } break;
     case TILE_LEAVES: {
         for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
-            float blob = rnd(x / 3, y / 3, 81) * 0.7f + rnd(x / 2, y / 2, 82) * 0.3f;
-            if (blob < 0.30f) { P(x, y, CLEAR); continue; }
-            float t = rnd(x / 2, y / 2, 83);
-            RGBA col = t < 0.34f ? RGBA{210, 128, 44} : (t < 0.68f ? RGBA{232, 162, 54} : RGBA{176, 96, 36});
-            col = vary(col, 0.86f + rnd(x, y, 84) * 0.28f);
-            if (blob > 0.82f) col = vary(col, 1.2f);
+            float blob = rnd(x / 4, y / 4, 81) * 0.65f + rnd(x / 2, y / 2, 82) * 0.35f;
+            // Feuillage plein (sans transparence) et peu bruité : lisible et sans effet « poivre » à distance.
+            // Base neutre et claire : la teinte de biome (couleur par sommet) donne l'essence de l'arbre.
+            RGBA col = vary({228, 234, 216}, 0.94f + 0.09f * blob + rnd(x, y, 84) * 0.06f);
+            if (blob < 0.24f) col = vary(col, 0.84f);
+            else if (blob > 0.78f) col = vary(col, 1.10f);
+            if (irnd(x, y, 85, 0, 23) == 0) col = vary(col, 1.16f);
+            if (irnd(x, y, 86, 0, 31) == 0) col = vary(col, 0.80f);
             P(x, y, col);
         }
     } break;
@@ -379,9 +383,9 @@ void paintTile(Canvas& c, int ox, int oy, int tile) {
         const float blades[7][3] = {{6, 30, 5}, {9, 30, 12}, {12, 30, 8}, {16, 30, 16}, {19, 31, 22}, {22, 30, 25}, {26, 30, 20}};
         for (auto& b : blades) {
             float bx = b[0], by = b[1], top = b[2];
-            RGBA col = vary({66, 152, 92}, 0.85f + (bx * 0.013f));
+            RGBA col = vary({198, 214, 186}, 0.85f + (bx * 0.013f));
             c.line(ox + bx, oy + by, ox + bx + (16 - bx) * 0.28f, oy + top, 1.25f, col);
-            c.line(ox + bx, oy + by, ox + bx + (16 - bx) * 0.28f, oy + top + 6, 0.55f, {110, 190, 116});
+            c.line(ox + bx, oy + by, ox + bx + (16 - bx) * 0.28f, oy + top + 6, 0.55f, {238, 246, 226});
         }
     } break;
     case TILE_MOONSHROOM: {
@@ -424,6 +428,292 @@ void paintTile(Canvas& c, int ox, int oy, int tile) {
             RGBA col = vary({44, 44, 54}, 0.55f + v * 0.9f);
             if (v > 0.8f) col = {86, 86, 98};
             if (v < 0.2f) col = {22, 22, 28};
+            P(x, y, col);
+        }
+    } break;
+    // --- v0.6.0 « Renaissance » : nouveaux sols, bois et flore
+    case TILE_PODZOL_TOP: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
+            float n = rnd(x, y, 601) * 0.25f + rnd(x / 3, y / 3, 602) * 0.2f;
+            RGBA col = vary({92, 72, 46}, 0.82f + n);
+            if (irnd(x, y, 603, 0, 13) == 0) col = {150, 112, 62};
+            if (irnd(x, y, 604, 0, 17) == 0) col = {64, 86, 52};
+            if (std::sin(x * 0.8f + y * 0.3f + rnd(x / 4, y / 4, 605) * 4.0f) > 0.82f) col = vary(col, 0.78f);
+            P(x, y, col);
+        }
+    } break;
+    case TILE_PODZOL_SIDE: {
+        for (int x = 0; x < 32; ++x) {
+            int edge = 6 + irnd(x, 7, 606, 0, 4);
+            for (int y = 0; y < 32; ++y) {
+                RGBA col;
+                if (y < edge) {
+                    col = vary({92, 72, 46}, 0.86f + rnd(x, y, 601) * 0.24f);
+                    if (irnd(x, y, 603, 0, 9) == 0) col = {140, 102, 58};
+                } else {
+                    col = vary({96, 68, 48}, 0.84f + rnd(x, y, 3) * 0.28f);
+                    if (irnd(x / 3, y / 3, 4, 0, 10) == 0) col = vary(col, 0.72f);
+                }
+                P(x, y, col);
+            }
+        }
+    } break;
+    case TILE_MOSS_TOP: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
+            float n = rnd(x, y, 611) * 0.24f + rnd(x / 2, y / 2, 612) * 0.2f - 0.15f;
+            RGBA col = vary({200, 212, 190}, 1.0f + n);
+            if (irnd(x, y, 613, 0, 19) == 0) col = {242, 246, 226};
+            if (irnd(x, y, 614, 0, 23) == 0) col = {158, 174, 156};
+            P(x, y, col);
+        }
+    } break;
+    case TILE_MOSS_SIDE: {
+        for (int x = 0; x < 32; ++x) {
+            int edge = 6 + irnd(x, 8, 615, 0, 5);
+            for (int y = 0; y < 32; ++y) {
+                RGBA col;
+                if (y < edge) col = vary({200, 212, 190}, 0.86f + rnd(x, y, 611) * 0.25f);
+                else col = vary({96, 68, 48}, 0.84f + rnd(x, y, 3) * 0.28f);
+                P(x, y, col);
+            }
+        }
+    } break;
+    case TILE_MUD: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
+            float n = rnd(x / 2, y / 2, 621) * 0.26f + rnd(x, y, 622) * 0.12f;
+            RGBA col = vary({72, 58, 48}, 0.82f + n);
+            if (std::sin(x * 0.35f + std::sin(y * 0.2f) * 2.2f) > 0.78f) col = vary(col, 0.72f);
+            if (irnd(x, y, 623, 0, 31) == 0) col = {108, 122, 92};
+            P(x, y, col);
+        }
+    } break;
+    case TILE_ICE: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
+            float n = rnd(x / 3, y / 3, 631) * 0.14f + rnd(x, y, 632) * 0.08f;
+            RGBA col = vary({132, 190, 224}, 0.9f + n);
+            float crack = std::sin(x * 0.42f + y * 0.21f + rnd(x / 5, y / 5, 633) * 3.0f);
+            if (crack > 0.88f) col = {214, 242, 252};
+            if (crack < -0.9f) col = {92, 150, 196};
+            if (irnd(x / 2, y / 2, 634, 0, 29) == 0) col = {190, 230, 248};
+            P(x, y, col);
+        }
+    } break;
+    case TILE_MOSSY_STONE: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
+            float moss = rnd(x / 4, y / 4, 641) * 0.7f + rnd(x, y, 642) * 0.3f;
+            RGBA col = vary({116, 124, 136}, 0.86f + rnd(x, y, 643) * 0.25f);
+            if (moss > 0.58f) col = vary({62, 126, 74}, 0.82f + rnd(x, y, 644) * 0.32f);
+            if (moss > 0.78f) col = {100, 166, 96};
+            if (irnd(x / 3, y / 3, 645, 0, 11) == 0) col = vary(col, 0.74f);
+            P(x, y, col);
+        }
+    } break;
+    case TILE_SPRUCE_LOG_SIDE: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
+            float ridge = std::sin(x * 0.9f + std::sin(y * 0.18f + x * 0.2f) * 1.2f);
+            RGBA col = vary({66, 48, 36}, 0.92f + ridge * 0.14f + rnd(x, y, 651) * 0.14f - 0.05f);
+            if (ridge < -0.86f) col = vary(col, 0.64f);
+            if (irnd(x, y, 652, 0, 41) == 0) col = {108, 82, 58};
+            P(x, y, col);
+        }
+    } break;
+    case TILE_SPRUCE_LOG_TOP: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
+            float dx = x - 15.5f, dy = y - 15.5f;
+            float r = std::sqrt(dx * dx + dy * dy);
+            int ring = int(r * 0.78f + std::sin(std::atan2(dy, dx) * 6.0f) * 0.6f);
+            RGBA col = vary({170, 132, 88}, 0.86f + 0.14f * float(ring % 2) + rnd(x, y, 653) * 0.08f);
+            if (x < 3 || y < 3 || x > 28 || y > 28) col = vary({58, 42, 32}, 0.9f);
+            if (r < 2.2f) col = {104, 76, 52};
+            P(x, y, col);
+        }
+    } break;
+    case TILE_CHERRY_LOG_SIDE: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
+            float ridge = std::sin(y * 0.7f + std::sin(x * 0.25f) * 1.4f);
+            RGBA col = vary({74, 42, 56}, 0.9f + ridge * 0.12f + rnd(x, y, 661) * 0.12f - 0.04f);
+            if (std::fabs(std::sin(y * 0.42f + x * 0.1f)) > 0.93f) col = {132, 78, 96};
+            if (x < 2 || x > 29) col = vary(col, 0.72f);
+            P(x, y, col);
+        }
+    } break;
+    case TILE_CHERRY_LOG_TOP: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
+            float dx = x - 15.5f, dy = y - 15.5f;
+            float r = std::sqrt(dx * dx + dy * dy) + std::sin(std::atan2(dy, dx) * 5.0f) * 1.1f;
+            int ring = int(r * 0.8f);
+            RGBA col = vary({186, 128, 142}, 0.86f + 0.14f * float(ring % 2) + rnd(x, y, 662) * 0.08f);
+            if (x < 3 || y < 3 || x > 28 || y > 28) col = vary({68, 38, 52}, 0.95f);
+            if (r < 2.2f) col = {128, 76, 94};
+            P(x, y, col);
+        }
+    } break;
+    case TILE_ACACIA_LOG_SIDE: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
+            float ridge = std::sin(x * 0.6f + std::sin(y * 0.22f + x * 0.15f) * 1.6f);
+            RGBA col = vary({116, 96, 72}, 0.9f + ridge * 0.13f + rnd(x, y, 671) * 0.14f - 0.04f);
+            if (ridge < -0.82f) col = vary(col, 0.66f);
+            if (std::sin(y * 0.5f + x * 0.22f) > 0.92f) col = {166, 142, 106};
+            P(x, y, col);
+        }
+    } break;
+    case TILE_ACACIA_LOG_TOP: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
+            float dx = x - 15.5f, dy = y - 15.5f;
+            float r = std::sqrt(dx * dx + dy * dy);
+            int ring = int(r * 0.72f + std::sin(std::atan2(dy, dx) * 4.0f) * 0.9f);
+            RGBA col = vary({176, 142, 96}, 0.86f + 0.14f * float(ring % 2) + rnd(x, y, 672) * 0.08f);
+            if (x < 3 || y < 3 || x > 28 || y > 28) col = vary({102, 84, 64}, 0.92f);
+            if (r < 2.2f) col = {126, 98, 66};
+            P(x, y, col);
+        }
+    } break;
+    case TILE_MANGROVE_LOG_SIDE: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
+            float ridge = std::sin(x * 0.75f + std::sin(y * 0.3f) * 1.5f);
+            RGBA col = vary({64, 56, 44}, 0.88f + ridge * 0.14f + rnd(x, y, 681) * 0.15f - 0.04f);
+            if (ridge < -0.84f) col = vary(col, 0.62f);
+            if (irnd(x, y, 682, 0, 23) == 0) col = {82, 112, 66};
+            if (x < 2 || x > 29) col = vary(col, 0.75f);
+            P(x, y, col);
+        }
+    } break;
+    case TILE_MANGROVE_LOG_TOP: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
+            float dx = x - 15.5f, dy = y - 15.5f;
+            float r = std::sqrt(dx * dx + dy * dy) + std::sin(std::atan2(dy, dx) * 7.0f) * 1.0f;
+            int ring = int(r * 0.8f);
+            RGBA col = vary({136, 116, 84}, 0.86f + 0.14f * float(ring % 2) + rnd(x, y, 683) * 0.08f);
+            if (x < 3 || y < 3 || x > 28 || y > 28) col = vary({58, 50, 40}, 0.94f);
+            if (r < 2.2f) col = {94, 78, 58};
+            P(x, y, col);
+        }
+    } break;
+    case TILE_MUSH_STEM: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
+            float fib = std::sin(x * 0.9f + std::sin(y * 0.25f) * 1.2f);
+            RGBA col = vary({206, 196, 172}, 0.9f + fib * 0.08f + rnd(x, y, 691) * 0.1f - 0.04f);
+            if (x < 2 || x > 29) col = vary(col, 0.78f);
+            if (irnd(x, y, 692, 0, 27) == 0) col = {164, 148, 132};
+            P(x, y, col);
+        }
+    } break;
+    case TILE_MUSH_CAP: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
+            float n = rnd(x / 3, y / 3, 693) * 0.22f + rnd(x, y, 694) * 0.1f;
+            RGBA col = vary({78, 62, 138}, 0.86f + n);
+            if (y > 24) col = vary({106, 86, 164}, 0.9f + n);
+            if (std::sin(x * 0.45f + y * 0.3f) > 0.86f) col = vary(col, 0.8f);
+            int sx = x % 11 - 5, sy = y % 9 - 4;
+            if (sx * sx + sy * sy <= 5 && (x / 11 + y / 9) % 2 == 0) col = {176, 242, 248};
+            P(x, y, col);
+        }
+    } break;
+    case TILE_REED: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) P(x, y, CLEAR);
+        const float reeds[6][2] = {{6, 3}, {10, 8}, {15, 2}, {19, 6}, {23, 10}, {26, 4}};
+        for (auto& r : reeds) {
+            c.line(ox + r[0], oy + 31, ox + r[0] + (16 - r[0]) * 0.12f, oy + r[1], 1.25f, {200, 212, 186});
+            c.line(ox + r[0] + 0.6f, oy + 31, ox + r[0] + (16 - r[0]) * 0.12f + 0.6f, oy + r[1], 0.5f, {238, 242, 220});
+            c.ellipse(ox + r[0] + (16 - r[0]) * 0.12f, oy + r[1] + 3, 1.9f, 4.4f, {154, 112, 68});
+            c.px(ox + r[0] + (16 - r[0]) * 0.12f, oy + r[1] + 1, {206, 166, 112});
+        }
+    } break;
+    case TILE_FERN: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) P(x, y, CLEAR);
+        for (int k = 0; k < 5; ++k) {
+            float a = -0.9f + k * 0.45f;
+            float ex = 16 + std::sin(a) * 13, ey = 5 + std::fabs(std::cos(a)) * 5;
+            c.line(ox + 16, oy + 30, ox + ex, oy + ey, 1.2f, vary({196, 212, 184}, 0.85f + k * 0.05f));
+            for (int t = 1; t <= 4; ++t) {
+                float f = float(t) / 5.0f;
+                float px_ = 16 + (ex - 16) * f, py_ = 30 + (ey - 30) * f;
+                float len = 4.2f * (1.0f - f * 0.55f);
+                c.line(ox + px_, oy + py_, ox + px_ - len, oy + py_ - 2.5f, 0.8f, {230, 240, 214});
+                c.line(ox + px_, oy + py_, ox + px_ + len, oy + py_ - 2.5f, 0.8f, {178, 196, 168});
+            }
+        }
+    } break;
+    case TILE_FLOWER_RED: case TILE_FLOWER_BLUE: case TILE_FLOWER_PINK: case TILE_FLOWER_GOLD: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) P(x, y, CLEAR);
+        RGBA petal = tile == TILE_FLOWER_RED ? RGBA{226, 72, 68} : (tile == TILE_FLOWER_BLUE ? RGBA{96, 142, 238} :
+                     (tile == TILE_FLOWER_PINK ? RGBA{242, 146, 198} : RGBA{248, 212, 86}));
+        RGBA petalL = vary(petal, 1.25f), petalD = vary(petal, 0.72f);
+        c.line(ox + 16, oy + 31, ox + 16, oy + 16, 1.3f, {66, 142, 84});
+        c.line(ox + 16, oy + 25, ox + 11, oy + 21, 1.0f, {82, 158, 92});
+        c.line(ox + 16, oy + 23, ox + 21, oy + 19, 1.0f, {82, 158, 92});
+        for (int k = 0; k < 5; ++k) {
+            float a = k * 1.2566f - 0.4f;
+            float fx = 16 + std::cos(a) * 5.4f, fy = 12 + std::sin(a) * 5.4f;
+            c.ellipse(ox + fx, oy + fy, 4.2f, 3.6f, petalD);
+            c.ellipse(ox + fx - 0.4f, oy + fy - 0.4f, 3.2f, 2.7f, petal);
+            c.disc(ox + fx - 1.1f, oy + fy - 1.1f, 1.2f, petalL);
+        }
+        c.disc(ox + 16, oy + 12, 3.0f, tile == TILE_FLOWER_GOLD ? RGBA{172, 110, 48} : RGBA{250, 230, 132});
+        c.disc(ox + 15.4f, oy + 11.4f, 1.2f, {255, 250, 222});
+    } break;
+    case TILE_DRY_BUSH: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) P(x, y, CLEAR);
+        const float br[6][4] = {{16, 30, 9, 14}, {16, 30, 23, 12}, {12, 22, 6, 10}, {20, 22, 26, 8}, {14, 18, 14, 4}, {18, 20, 21, 5}};
+        for (auto& b : br) {
+            c.line(ox + b[0], oy + b[1], ox + b[2], oy + b[3], 1.5f, vary({134, 102, 66}, 0.86f + rnd(int(b[2]), int(b[3]), 701) * 0.28f));
+            c.line(ox + b[0], oy + b[1], ox + b[2], oy + b[3], 0.6f, {182, 146, 98});
+        }
+        c.line(ox + 8, oy + 13, ox + 4, oy + 8, 1.0f, {152, 116, 76});
+        c.line(ox + 24, oy + 12, ox + 28, oy + 6, 1.0f, {152, 116, 76});
+    } break;
+    case TILE_LILY: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) P(x, y, CLEAR);
+        c.disc(ox + 16, oy + 16, 12.0f, {40, 116, 76});
+        c.disc(ox + 16, oy + 16, 11.0f, {56, 148, 86});
+        c.line(ox + 16, oy + 16, ox + 28, oy + 16, 3.2f, CLEAR);
+        c.line(ox + 16, oy + 16, ox + 16, oy + 4, 0.8f, {98, 186, 108});
+        c.line(ox + 16, oy + 16, ox + 5, oy + 22, 0.8f, {98, 186, 108});
+        c.line(ox + 16, oy + 16, ox + 25, oy + 26, 0.8f, {36, 104, 68});
+        c.ellipse(ox + 12, oy + 11, 5.4f, 4.2f, {110, 196, 112});
+        c.disc(ox + 16, oy + 16, 2.2f, {242, 214, 244});
+        c.disc(ox + 15.4f, oy + 15.4f, 1.0f, {255, 246, 200});
+    } break;
+    case TILE_KELP: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) P(x, y, CLEAR);
+        for (int k = 0; k < 3; ++k) {
+            float bx = 9 + k * 7;
+            for (int y = 30; y >= 2; y -= 2) {
+                float sway = std::sin((30 - y) * 0.3f + k * 1.7f) * 2.6f;
+                c.line(ox + bx + sway * 0.6f, oy + y, ox + bx + sway, oy + y - 3, 1.4f, vary({44, 128, 96}, 0.8f + k * 0.08f + (30 - y) * 0.006f));
+            }
+            for (int t = 0; t < 4; ++t) {
+                float yy = 7 + t * 6 + k * 2;
+                float sway = std::sin((30 - yy) * 0.3f + k * 1.7f) * 2.6f;
+                c.ellipse(ox + bx + sway - 2.4f, oy + yy, 2.8f, 1.6f, {76, 170, 122});
+                c.ellipse(ox + bx + sway + 2.4f, oy + yy + 1.5f, 2.8f, 1.6f, {58, 146, 108});
+            }
+        }
+    } break;
+    case TILE_VINE: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) P(x, y, CLEAR);
+        for (int k = 0; k < 4; ++k) {
+            float bx = 5 + k * 7.4f;
+            for (int y = 0; y < 32; y += 2) {
+                float sway = std::sin(y * 0.26f + k * 1.5f) * 1.8f;
+                c.px(ox + int(bx + sway), oy + y, vary({190, 206, 180}, 0.85f + (k % 2) * 0.2f));
+                c.px(ox + int(bx + sway), oy + y + 1, {152, 172, 152});
+            }
+            for (int t = 0; t < 5; ++t) {
+                float yy = 4 + t * 6 + (k % 2) * 2;
+                float sway = std::sin(yy * 0.26f + k * 1.5f) * 1.8f;
+                c.ellipse(ox + bx + sway - 2.1f, oy + yy, 2.6f, 2.0f, {224, 236, 212});
+                c.ellipse(ox + bx + sway + 2.1f, oy + yy + 2, 2.6f, 2.0f, {176, 196, 172});
+                if (t == 2) c.disc(ox + bx + sway, oy + yy + 1, 1.4f, {238, 180, 220});
+            }
+        }
+    } break;
+    case TILE_MOSS_CARPET: {
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
+            float n = rnd(x, y, 711) * 0.3f + rnd(x / 2, y / 2, 712) * 0.2f;
+            RGBA col = vary({198, 210, 188}, 0.78f + n);
+            if (irnd(x, y, 713, 0, 21) == 0) col = {240, 244, 224};
+            if (irnd(x, y, 714, 0, 17) == 0) col = {158, 176, 156};
             P(x, y, col);
         }
     } break;
@@ -920,7 +1210,11 @@ void buildItemAtlas(TextureData& out) {
         } else if (i >= 48) {
             drawSpecialIcon(c, ox, oy, i);
         } else if (i >= ICON_ARROW) {
-            drawSpecialIcon(c, ox, oy, i);
+            int carrier = -1;
+            // Icônes d'objets déportées (cellules 41..47) : on retrouve l'objet dont l'icône pointe ici.
+            for (int k = 1; k < ITEM_COUNT && carrier < 0; ++k) if (itemDef(uint16_t(k)).icon == i) carrier = k;
+            if (carrier > 0) drawItemIcon(c, terrain, ox, oy, carrier, blockDef(itemDef(uint16_t(carrier)).placeBlock));
+            else drawSpecialIcon(c, ox, oy, i);
         } else {
             for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) c.px(ox + x, oy + y, {0, 0, 0, 0});
         }

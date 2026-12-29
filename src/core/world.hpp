@@ -20,10 +20,24 @@ struct Vertex {
     float shade; // éclairage directionnel * occlusion ambiante
     float sky;   // 0..1
     float blk;   // 0..1
+    float r, g, b; // teinte procédurale (biome, eau, feuillage)
 };
 
-enum class Biome : uint8_t { Ocean = 0, Plaines, Foret, Desert, Pics, Braise, Count };
+// 12 biomes : les 6 historiques (index 0..5, compatibilité) + 6 nouveaux écosystèmes.
+enum class Biome : uint8_t {
+    Ocean = 0, Plaines, Foret, Desert, Pics, Braise,
+    Taiga, Savane, Marais, Cerisiers, Jungle, Toundra,
+    Count
+};
 const char* biomeName(Biome b);
+
+struct BiomeColors {
+    Vec3 grass{1, 1, 1};
+    Vec3 foliage{1, 1, 1};
+    Vec3 water{1, 1, 1};
+    Vec3 fog{1, 1, 1}; // brume locale très légère propre au biome
+};
+BiomeColors biomeColorsFor(Biome b);
 
 struct TerrainColumn {
     int height = SEA_LEVEL;
@@ -31,6 +45,12 @@ struct TerrainColumn {
     float temperature = 0.0f;
     float humidity = 0.0f;
     float continental = 0.0f;
+    float erosion = 0.0f;
+    float ridges = 0.0f;
+    float weirdness = 0.0f;
+    float river = 0.0f;       // 0 = hors rivière, 1 = plein lit
+    uint8_t topTile = 0;      // tuile de surface (pour LOD lointain / maillage)
+    uint8_t sideTile = 0;
 };
 
 inline uint64_t chunkKey(int cx, int cz) { return (uint64_t(uint32_t(cx)) << 32) | uint32_t(cz); }
@@ -53,8 +73,11 @@ struct Chunk {
     std::array<uint8_t, CHUNK_VOLUME> blocks{};
     std::array<uint8_t, CHUNK_VOLUME> sky{};
     std::array<uint8_t, CHUNK_VOLUME> blk{};
+    std::array<uint8_t, CHUNK_W * CHUNK_W> biomes{}; // biome par colonne (0..CHUNK_W^2-1), pour teintes et LOD
+    int maxY = 0;                                    // plus haute couche non vide (borne le maillage)
     std::vector<Vertex> solidMesh, waterMesh;
     inline int idx(int x, int y, int z) const { return (y * CHUNK_W + z) * CHUNK_W + x; }
+    inline int colIdx(int x, int z) const { return z * CHUNK_W + x; }
 };
 
 struct Beacon {
@@ -87,6 +110,10 @@ public:
     TerrainColumn terrainAt(int wx, int wz) const;
     Biome biomeAt(int wx, int wz) const { return terrainAt(wx, wz).biome; }
     int heightAt(int wx, int wz) const { return terrainAt(wx, wz).height; }
+    // Biome d'une colonne chargée (sans recalcul de bruit), ou Plaines si chunk absent.
+    Biome loadedBiomeAt(int wx, int wz) const;
+    // Renseigne la tuile de surface et la teinte d'herbe/feuillage pour un LOD lointain.
+    void lodSurfaceAt(int wx, int wz, TerrainColumn& out) const { out = terrainAt(wx, wz); }
     Vec3 findSpawn();
     int findGroundY(int wx, int wz, int fromY = WORLD_H - 1) const; // sol chargé le plus haut avec 2 cases d'air
 
@@ -144,6 +171,12 @@ public:
     uint64_t totalGenerated() const { return totalGenerated_; }
 
 private:
+    TerrainColumn computeTerrainAt(int wx, int wz) const;
+    struct ColCacheEntry {
+        int32_t x = INT32_MIN, z = 0;
+        TerrainColumn col;
+    };
+    mutable std::vector<ColCacheEntry> colCache_;
     void generateChunk(Chunk& c);
     void initChunkLighting(Chunk& c);
     void applySavedEditsToChunk(Chunk& c);

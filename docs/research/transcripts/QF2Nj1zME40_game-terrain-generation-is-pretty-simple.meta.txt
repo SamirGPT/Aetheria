@@ -1,0 +1,8 @@
+url: https://youtu.be/QF2Nj1zME40?si=1ZmLXFfHOfNcGekO
+id: QF2Nj1zME40
+title: ?
+author: ?
+backend: yt-dlp
+file: QF2Nj1zME40.en.json3
+segments: 91
+lines: 31

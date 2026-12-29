@@ -84,18 +84,22 @@ bool Game::hasSave() const {
 // ---------------------------------------------------------------------------
 void Game::loadSettings() {
     fov_ = 68.0f; renderDist_ = 4; touchSens_ = 1.0f; mouseSens_ = 1.0f; touchMode_ = 1; currentSlot_ = 1;
+    invertY_ = false; horizonLod_ = true; ambienceFx_ = true;
     FILE* f = std::fopen(settingsPath().c_str(), "rb");
     if (!f) return;
     char line[160];
     while (std::fgets(line, sizeof(line), f)) {
         char key[48], val[64];
         if (std::sscanf(line, "%47[^=]=%63s", key, val) != 2) continue;
-        if (std::strcmp(key, "dist") == 0) renderDist_ = std::clamp(std::atoi(val), 2, 8);
+        if (std::strcmp(key, "dist") == 0) renderDist_ = std::clamp(std::atoi(val), 2, MAX_RENDER_DIST);
         else if (std::strcmp(key, "touchmode") == 0) touchMode_ = std::clamp(std::atoi(val), 0, 2);
         else if (std::strcmp(key, "slot") == 0) currentSlot_ = std::clamp(std::atoi(val), 1, SAVE_SLOTS);
         else if (std::strcmp(key, "fov") == 0) fov_ = clampf(float(std::atof(val)), 55.0f, 95.0f);
         else if (std::strcmp(key, "touchsens") == 0) touchSens_ = clampf(float(std::atof(val)), 0.4f, 2.0f);
         else if (std::strcmp(key, "mousesens") == 0) mouseSens_ = clampf(float(std::atof(val)), 0.4f, 2.0f);
+        else if (std::strcmp(key, "inverty") == 0) invertY_ = std::atoi(val) != 0;
+        else if (std::strcmp(key, "horizonlod") == 0) horizonLod_ = std::atoi(val) != 0;
+        else if (std::strcmp(key, "ambiencefx") == 0) ambienceFx_ = std::atoi(val) != 0;
     }
     std::fclose(f);
 }
@@ -105,8 +109,9 @@ void Game::saveSettings() const {
     std::string tmp = settingsPath() + ".tmp";
     FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) return;
-    std::fprintf(f, "fov=%.2f\ndist=%d\ntouchsens=%.3f\nmousesens=%.3f\ntouchmode=%d\nslot=%d\n",
-                 fov_, renderDist_, touchSens_, mouseSens_, touchMode_, currentSlot_);
+    std::fprintf(f, "fov=%.2f\ndist=%d\ntouchsens=%.3f\nmousesens=%.3f\ntouchmode=%d\nslot=%d\ninverty=%d\nhorizonlod=%d\nambiencefx=%d\n",
+                 fov_, renderDist_, touchSens_, mouseSens_, touchMode_, currentSlot_,
+                 invertY_ ? 1 : 0, horizonLod_ ? 1 : 0, ambienceFx_ ? 1 : 0);
     std::fclose(f);
     std::rename(tmp.c_str(), settingsPath().c_str());
 }
@@ -119,6 +124,7 @@ void Game::setTouchControlsMode(int m) {
 
 void Game::resetSettings() {
     fov_ = 68.0f; renderDist_ = 4; touchSens_ = 1.0f; mouseSens_ = 1.0f; touchMode_ = 1;
+    invertY_ = false; horizonLod_ = true; ambienceFx_ = true;
     saveSettings();
     updateTouchVisibility();
 }
@@ -200,6 +206,14 @@ void Game::openSeedEditor(int slot) {
     seedEditValue_ = seed;
     seedEditText_ = std::to_string(seedEditValue_);
     state_ = GameState::WorldSeed;
+    touchRoles_.clear();
+    audio_.play(SND_UI, 0.6f);
+}
+
+void Game::openSubScreen(GameState s) {
+    if (s != GameState::Atlas && s != GameState::Commands && s != GameState::Stats) return;
+    settingsReturn_ = state_;
+    state_ = s;
     touchRoles_.clear();
     audio_.play(SND_UI, 0.6f);
 }
@@ -293,6 +307,8 @@ bool Game::startNewGameInSlot(int slot, uint32_t seed) {
     discoveredBiomes_ = 0; lastBiome_ = -1; biomeCheckTimer_ = 0.0f;
     nearWarmth_ = false; warmthCheckTimer_ = 0.0f; warmthMsgCd_ = 0.0f;
     loadingTime_ = 0.0f; loadingPct_ = 0.0f;
+    blocksMined_ = blocksPlaced_ = mobsDefeated_ = deaths_ = 0;
+    distanceWalked_ = 0.0f; playTime_ = 0.0f;
     state_ = GameState::Loading;
     return true;
 }
@@ -356,6 +372,8 @@ bool Game::continueSlot(int slot) {
     echoAction_ = EchoAction::None; inDome_ = false; hit_ = {};
     discoveredBiomes_ = 0; lastBiome_ = -1; biomeCheckTimer_ = 0.0f;
     nearWarmth_ = false; warmthCheckTimer_ = 0.0f; warmthMsgCd_ = 0.0f;
+    blocksMined_ = blocksPlaced_ = mobsDefeated_ = deaths_ = 0;
+    distanceWalked_ = 0.0f; playTime_ = 0.0f;
     loadingTime_ = 0.0f; loadingPct_ = 0.0f;
     state_ = GameState::Loading;
     return true;
@@ -441,6 +459,7 @@ const std::string& Game::lastMessage() const {
 void Game::die(const char* cause) {
     if (state_ != GameState::Playing) return;
     health_ = 0;
+    ++deaths_;
     deathCause_ = cause ? cause : "Cause inconnue";
     state_ = GameState::Dead;
     breakHeld_ = false; breakProgress_ = 0;
@@ -554,7 +573,7 @@ void Game::updateDiscovery(float dt) {
         lastBiome_ = b;
         if (isNew && discoveredBiomes_ != 0) {
             discoveredBiomes_ |= (1u << b);
-            addMessage(std::string("Nouveau biome exploré : ") + biomeName(Biome(b)) + " (" + std::to_string(discoveredBiomeCount()) + "/6)", 0xFF9AE8F0u);
+            addMessage(std::string("Nouveau biome exploré : ") + biomeName(Biome(b)) + " (" + std::to_string(discoveredBiomeCount()) + "/" + std::to_string(int(Biome::Count)) + ")", 0xFF9AE8F0u);
             audio_.play(SND_CRAFT, 0.35f, 1.15f);
         } else {
             discoveredBiomes_ |= (1u << b);
@@ -624,11 +643,12 @@ void Game::doAttackOnce() {
         Vec3 dir = CameraView{playerEye(), yaw_, pitch_}.forward();
         uint8_t etype = entities_.entities()[hitEntityIndex_].type;
         if (entities_.hitEntity(hitEntityIndex_, kSwordDamage[tier], dir, pos_)) {
+            if (hitEntityIndex_ < int(entities_.entities().size()) && entities_.entities()[hitEntityIndex_].health <= 0.0f) ++mobsDefeated_;
             audio_.play(SND_SWING, 0.7f, 0.95f + 0.1f * float(tier));
             audio_.play(SND_MOB_HURT, 0.6f, etype == CR_RODEUR ? 0.7f : 1.15f);
             handSwingT_ = 0.01f;
             attackCd_ = 0.42f;
-            if (etype == CR_TROTTER) audio_.play(SND_MOB_TROTTER, 0.55f, 1.3f);
+            if (etype == CR_TROTTER || etype == CR_LIEVRE || etype == CR_CERF) audio_.play(SND_MOB_TROTTER, 0.55f, etype == CR_CERF ? 0.8f : 1.3f);
             if (etype == CR_LUMIBICHE) audio_.play(SND_MOB_LUMI, 0.4f, 1.2f);
         }
     }
@@ -652,6 +672,7 @@ void Game::doBreakBlock(BlockPos p, uint8_t id, bool creativeBreak) {
     dropFor(center, id);
     if (world_.setBlock(p.x, p.y, p.z, BLOCK_AIR, true)) {
         lastBreakBlock_ = id;
+        ++blocksMined_;
         // Les plantes posées au-dessus tombent avec leur support
         uint8_t above = world_.getBlock(p.x, p.y + 1, p.z);
         if (above != BLOCK_AIR && blockDef(above).plant) {
@@ -743,6 +764,7 @@ void Game::doPlace() {
         return;
     }
     if (!world_.setBlock(tx, ty, tz, placeBlock, true)) return;
+    ++blocksPlaced_;
     if (!creative_) inv_.consumeSelected(1);
     audio_.play(SND_PLACE, 0.75f, 0.9f + 0.2f * float(hash32(uint32_t(tx * 17 + ty * 31 + tz)) & 255) / 255.0f);
     handSwingT_ = 0.01f;
@@ -873,8 +895,8 @@ void Game::updateTime(float dt) {
 }
 
 void Game::spawnInitialCreatures() {
-    int trotters = 0, lumis = 0;
-    for (int i = 0; i < 26 && (trotters < 3 || lumis < 2); ++i) {
+    int trotters = 0, lumis = 0, lievres = 0, cerfs = 0, papillons = 0;
+    for (int i = 0; i < 56 && (trotters < 3 || lumis < 2 || lievres < 2 || cerfs < 2 || papillons < 3); ++i) {
         uint32_t h = hash32(uint32_t(i) * 9176u + world_.seed() * 131u + 7u);
         float ang = float(h & 1023) / 1024.0f * 2.0f * PI;
         float rad = 7.0f + float((h >> 10) & 255) / 255.0f * 13.0f;
@@ -884,9 +906,20 @@ void Game::spawnInitialCreatures() {
         if (gy < 1) continue;
         uint8_t ground = world_.getBlock(x, gy, z);
         Biome b = world_.biomeAt(x, z);
-        if (trotters < 3 && ground == BLOCK_GRASS && (b == Biome::Plaines || b == Biome::Foret) && ((h >> 18) & 3) != 0) {
+        const bool grass = (ground == BLOCK_GRASS || ground == BLOCK_PODZOL || ground == BLOCK_MOSS_BLOCK);
+        const bool flowerB = (b == Biome::Cerisiers || b == Biome::Plaines || b == Biome::Foret || b == Biome::Jungle || b == Biome::Savane || b == Biome::Marais);
+        if (trotters < 3 && ground == BLOCK_GRASS && (b == Biome::Plaines || b == Biome::Foret || b == Biome::Savane) && ((h >> 18) & 3) != 0) {
             entities_.spawnCreature(CR_TROTTER, {x + 0.5f, gy + 1.03f, z + 0.5f});
             ++trotters;
+        } else if (lievres < 2 && (grass || ground == BLOCK_SNOW) && (b == Biome::Plaines || b == Biome::Savane || b == Biome::Toundra) && ((h >> 19) & 1)) {
+            entities_.spawnCreature(CR_LIEVRE, {x + 0.5f, gy + 1.03f, z + 0.5f});
+            ++lievres;
+        } else if (cerfs < 2 && grass && (b == Biome::Foret || b == Biome::Cerisiers || b == Biome::Taiga)) {
+            entities_.spawnCreature(CR_CERF, {x + 0.5f, gy + 1.03f, z + 0.5f});
+            ++cerfs;
+        } else if (papillons < 3 && flowerB && ((h >> 21) & 1)) {
+            entities_.spawnCreature(CR_PAPILLON, {x + 0.5f, gy + 1.7f, z + 0.5f});
+            ++papillons;
         } else if (lumis < 2 && (b == Biome::Foret || (b == Biome::Plaines && ((h >> 20) & 1)))) {
             entities_.spawnCreature(CR_LUMIBICHE, {x + 0.5f, gy + 3.0f, z + 0.5f});
             ++lumis;
@@ -998,6 +1031,7 @@ void Game::updateSurvival(float dt) {
 }
 
 void Game::updatePlayer(float dt, float moveX, float moveY, bool jump, bool descend, bool sprint) {
+    const Vec3 prevPos = pos_;
     moveX = clampf(moveX, -1, 1); moveY = clampf(moveY, -1, 1);
     Vec3 fwdH{-std::sin(yaw_), 0, -std::cos(yaw_)};
     Vec3 rightH{std::cos(yaw_), 0, -std::sin(yaw_)};
@@ -1050,6 +1084,10 @@ void Game::updatePlayer(float dt, float moveX, float moveY, bool jump, bool desc
     MoveOut m = moveBox(world_, pos_, vel_, halfW, height, dt);
     onGround_ = m.onGround;
     inWater_ = m.inWater;
+    {
+        float ddx = pos_.x - prevPos.x, ddz = pos_.z - prevPos.z;
+        distanceWalked_ += std::sqrt(ddx * ddx + ddz * ddz);
+    }
 
     if (!wasWater && inWater_ && preVy < -2.0f) audio_.play(SND_SPLASH, 0.7f, 0.95f + 0.1f * float(hash32(uint32_t(worldTime_ * 100.0f)) & 255) / 255.0f);
     if (m.onGround && !wasGround && !creative_) {
@@ -1081,6 +1119,7 @@ void Game::updatePlayer(float dt, float moveX, float moveY, bool jump, bool desc
 
 void Game::updatePlaying(float dt) {
     worldTime_ += dt;
+    playTime_ += dt;
     updateTime(dt);
     int cx = floorDiv(int(std::floor(pos_.x)), CHUNK_W), cz = floorDiv(int(std::floor(pos_.z)), CHUNK_W);
     world_.update(cx, cz, renderDist_, 5.0f);
@@ -1233,7 +1272,7 @@ void Game::updateTouchRoles(const InputFrame& in) {
             if (p.delta.x != 0 || p.delta.y != 0) {
                 float sens = BASE_TOUCH_SENS * touchSens_;
                 yaw_ -= (p.delta.x / uiScale_) * sens;
-                pitch_ -= (p.delta.y / uiScale_) * sens;
+                pitch_ += (invertY_ ? 1.0f : -1.0f) * (p.delta.y / uiScale_) * sens;
                 pitch_ = clampf(pitch_, -1.55f, 1.55f);
             }
         } else if (r.type == 2) {
@@ -1280,7 +1319,7 @@ void Game::handlePlayingInput(const InputFrame& in, float dt) {
         if (in.mouseDX != 0 || in.mouseDY != 0) {
             float sens = BASE_MOUSE_SENS * mouseSens_;
             yaw_ -= in.mouseDX * sens;
-            pitch_ -= in.mouseDY * sens;
+            pitch_ += (invertY_ ? 1.0f : -1.0f) * in.mouseDY * sens;
             pitch_ = clampf(pitch_, -1.55f, 1.55f);
         }
         if (!uiConsumed && leftPressed) attackPressedEdge = true;
@@ -1325,7 +1364,7 @@ void Game::handlePlayingInput(const InputFrame& in, float dt) {
 
     // --- gamepad
     if (in.gpLookX != 0) yaw_ -= in.gpLookX * 2.5f * dt;
-    if (in.gpLookY != 0) { pitch_ -= in.gpLookY * 1.8f * dt; pitch_ = clampf(pitch_, -1.55f, 1.55f); }
+    if (in.gpLookY != 0) { pitch_ += (invertY_ ? 1.0f : -1.0f) * in.gpLookY * 1.8f * dt; pitch_ = clampf(pitch_, -1.55f, 1.55f); }
     kx += in.gpMoveX; ky += in.gpMoveY;
 
     // --- tactile
@@ -1387,7 +1426,7 @@ void Game::handleMenuInput(const InputFrame& in) {
     } else if (state_ == GameState::Dead) {
         if (in.anyKeyPressed(KEY_ENTER) || in.anyKeyPressed(KEY_SPACE)) respawn();
         if (in.anyKeyPressed(KEY_ESCAPE) || in.anyKeyPressed(KEY_BACK)) { state_ = GameState::Title; hasSave_ = hasSlotSave(currentSlot_); touchRoles_.clear(); }
-    } else if (state_ == GameState::Settings) {
+    } else if (state_ == GameState::Settings || state_ == GameState::Atlas || state_ == GameState::Commands || state_ == GameState::Stats) {
         if (in.anyKeyPressed(KEY_ESCAPE) || in.anyKeyPressed(KEY_BACK)) { state_ = settingsReturn_; touchRoles_.clear(); audio_.play(SND_UI, 0.5f); }
     } else if (state_ == GameState::Worlds) {
         if (in.anyKeyPressed(KEY_ESCAPE) || in.anyKeyPressed(KEY_BACK)) { state_ = GameState::Title; hasSave_ = hasSlotSave(currentSlot_); touchRoles_.clear(); audio_.play(SND_UI, 0.5f); }
@@ -1410,6 +1449,10 @@ void Game::handleUiAction(int id) {
             openWorlds();
         } else if (id == BTN_SETTINGS) {
             openSettings();
+        } else if (id == BTN_ATLAS) {
+            openSubScreen(GameState::Atlas);
+        } else if (id == BTN_COMMANDS) {
+            openSubScreen(GameState::Commands);
         } else if (id == BTN_QUIT) {
             quitRequested_ = true;
         }
@@ -1425,6 +1468,9 @@ void Game::handleUiAction(int id) {
         else if (id == BTN_SAVE) { if (saveGame()) audio_.play(SND_CRAFT, 0.6f); }
         else if (id == BTN_CREATIVE) { setCreative(!creative_); audio_.play(SND_UI, 0.7f); }
         else if (id == BTN_SETTINGS) { openSettings(); }
+        else if (id == BTN_ATLAS) { openSubScreen(GameState::Atlas); }
+        else if (id == BTN_COMMANDS) { openSubScreen(GameState::Commands); }
+        else if (id == BTN_STATS) { openSubScreen(GameState::Stats); }
         else if (id == BTN_TO_TITLE) {
             saveGame();
             state_ = GameState::Title; hasSave_ = hasSlotSave(currentSlot_); toasts_.clear(); touchRoles_.clear(); audio_.play(SND_UI, 0.6f);
@@ -1513,6 +1559,17 @@ void Game::handleUiAction(int id) {
         else if (id == BTN_SET_MOUSE_MINUS) { setMouseSensitivity(mouseSens_ - 0.15f); audio_.play(SND_UI, 0.4f); }
         else if (id == BTN_SET_MOUSE_PLUS) { setMouseSensitivity(mouseSens_ + 0.15f); audio_.play(SND_UI, 0.4f); }
         else if (id == BTN_SET_TOUCHMODE) { setTouchControlsMode(touchMode_ == 1 ? 0 : (touchMode_ == 0 ? 2 : 1)); audio_.play(SND_UI, 0.4f); }
+        else if (id == BTN_SET_INVERTY) { setInvertY(!invertY_); audio_.play(SND_UI, 0.4f); }
+        else if (id == BTN_SET_LOD) { setHorizonLod(!horizonLod_); audio_.play(SND_UI, 0.4f); }
+        else if (id == BTN_SET_FX) { setAmbienceFx(!ambienceFx_); audio_.play(SND_UI, 0.4f); }
+    } else if (state_ == GameState::Atlas || state_ == GameState::Commands || state_ == GameState::Stats) {
+        if (id == BTN_SUB_CLOSE) {
+            state_ = settingsReturn_;
+            touchRoles_.clear();
+            audio_.play(SND_UI, 0.5f);
+        } else if (id == BTN_ATLAS) { state_ = GameState::Atlas; audio_.play(SND_UI, 0.45f); }
+        else if (id == BTN_COMMANDS) { state_ = GameState::Commands; audio_.play(SND_UI, 0.45f); }
+        else if (id == BTN_STATS) { state_ = GameState::Stats; audio_.play(SND_UI, 0.45f); }
     } else if (state_ == GameState::Worlds) {
         if (id >= BTN_WORLD_SLOT_BASE && id < BTN_WORLD_SLOT_BASE + SAVE_SLOTS) {
             selectedWorldSlot_ = id - BTN_WORLD_SLOT_BASE + 1;
@@ -1605,12 +1662,15 @@ void Game::buildUiButtons() {
     const float W = uiW_, H = uiH_;
     auto rnd = [](float v) { return std::round(v); };
     if (state_ == GameState::Title) {
-        const float bw = 360, bh = 44, x = rnd(W * 0.5f - bw * 0.5f), y0 = 232, gap = 5;
+        const float bw = 360, bh = 40, x = rnd(W * 0.5f - bw * 0.5f), y0 = 224, gap = 4;
         addButton(BTN_NEW, x, y0, bw, bh, "Nouvelle partie", 0, ICON_STAR, true, true, "Forger un nouveau monde");
         addButton(BTN_CONTINUE, x, y0 + (bh + gap), bw, bh, "Continuer", 0, ICON_BOOK, hasSave_, false, hasSave_ ? "Reprendre la dernière sauvegarde" : "Aucune sauvegarde pour l'instant");
         addButton(BTN_WORLDS, x, y0 + (bh + gap) * 2, bw, bh, "Mes mondes", 0, ICON_EYE, true, false, "Sauvegardes, graines et nouveaux mondes");
-        addButton(BTN_SETTINGS, x, y0 + (bh + gap) * 3, bw, bh, "Paramètres", 0, ICON_GEAR, true, false, "Champ de vision, rendu, sensibilités, tactile");
+        addButton(BTN_SETTINGS, x, y0 + (bh + gap) * 3, bw, bh, "Paramètres", 0, ICON_GEAR, true, false, "Rendu, horizon lointain, sensibilités, tactile");
         addButton(BTN_QUIT, x, y0 + (bh + gap) * 4, bw, bh, "Quitter", 0, ICON_CROSS, true, false, "");
+        const float hw = (bw - 6) * 0.5f, hy = y0 + (bh + gap) * 5;
+        addButton(BTN_ATLAS, x, hy, hw, 36, "Atlas", 0, ICON_EYE, true, false, "Les 12 biomes d'Aetheria");
+        addButton(BTN_COMMANDS, x + hw + 6, hy, hw, 36, "Commandes", 0, ICON_BOOK, true, false, "Clavier, tactile, manette");
     } else if (state_ == GameState::Playing) {
         addButton(BTN_BAG, W - 90, 24, 38, 38, "", 3, ICON_SACK, true, false, "");
         addButton(BTN_PAUSE, W - 46, 24, 38, 38, "", 3, ICON_PAUSE, true, false, "");
@@ -1622,15 +1682,18 @@ void Game::buildUiButtons() {
             addSlot(BTN_HOTBAR_BASE + i, hx + i * 47, hy, 42, icon, cnt, inv_.selected == i, true);
         }
     } else if (state_ == GameState::Paused) {
-        const float pw = 400, ph = 430, px = rnd(W * 0.5f - pw * 0.5f), py = rnd(H * 0.5f - ph * 0.5f);
-        const float bw = pw - 72, bx = px + 36, bh = 40, gap = 5;
-        float by = py + 100;
-        addButton(BTN_RESUME, bx, by, bw, bh, "Reprendre", 0, ICON_HAND, true, true, "");
-        addButton(BTN_SAVE, bx, by + (bh + gap), bw, bh, "Sauvegarder", 0, ICON_BOOK, true, false, "");
-        addButton(BTN_CREATIVE, bx, by + (bh + gap) * 2, bw, bh, creative_ ? "Mode créatif : ACTIVÉ" : "Mode créatif : désactivé", 0, ICON_STAR, true, false, "");
-        addButton(BTN_SETTINGS, bx, by + (bh + gap) * 3, bw, bh, "Paramètres", 0, ICON_GEAR, true, false, "");
-        addButton(BTN_TO_TITLE, bx, by + (bh + gap) * 4, bw, bh, "Menu principal", 0, ICON_ARROW, true, false, "");
-        addButton(BTN_QUIT_APP, bx, by + (bh + gap) * 5, bw, bh, "Quitter le jeu", 0, ICON_CROSS, true, false, "");
+        const float pw = 476, ph = 388, px = rnd(W * 0.5f - pw * 0.5f), py = rnd(H * 0.5f - ph * 0.5f);
+        const float cw = (pw - 44 - 8) * 0.5f, x0 = px + 22, x1 = x0 + cw + 8, bh = 38, gap = 5, by = py + 96;
+        auto ry = [&](int r) { return by + r * (bh + gap); };
+        addButton(BTN_RESUME, x0, ry(0), cw, bh, "Reprendre", 0, ICON_HAND, true, true, "");
+        addButton(BTN_SAVE, x1, ry(0), cw, bh, "Sauvegarder", 0, ICON_BOOK, true, false, "");
+        addButton(BTN_CREATIVE, x0, ry(1), cw, bh, "Mode créatif", 0, ICON_STAR, true, false, creative_ ? "Activé : vol libre" : "Désactivé");
+        addButton(BTN_SETTINGS, x1, ry(1), cw, bh, "Paramètres", 0, ICON_GEAR, true, false, "");
+        addButton(BTN_ATLAS, x0, ry(2), cw, bh, "Atlas des biomes", 0, ICON_EYE, true, false, "");
+        addButton(BTN_COMMANDS, x1, ry(2), cw, bh, "Commandes", 0, ICON_BOOK, true, false, "");
+        addButton(BTN_STATS, x0, ry(3), cw, bh, "Statistiques", 0, ICON_STAR, true, false, "");
+        addButton(BTN_TO_TITLE, x1, ry(3), cw, bh, "Menu principal", 0, ICON_ARROW, true, false, "");
+        addButton(BTN_QUIT_APP, x0, ry(4), cw * 2 + 8, bh, "Quitter le jeu", 0, ICON_CROSS, true, false, "");
     } else if (state_ == GameState::Inventory) {
         const float pw = std::min(W - 32.0f, 920.0f), ph = 436;
         const float px = rnd(W * 0.5f - pw * 0.5f), py = rnd((H - ph) * 0.5f + 6);
@@ -1719,18 +1782,35 @@ void Game::buildUiButtons() {
         addButton(BTN_RESPAWN, px + 46, py + 176, pw - 92, 44, "Réapparaître", 0, ICON_HEART, true, true, "");
         addButton(BTN_DEAD_TITLE, px + 46, py + 228, pw - 92, 40, "Menu principal", 0, ICON_ARROW, true, false, "");
     } else if (state_ == GameState::Settings) {
-        const float pw = std::min(W - 32.0f, 680.0f), ph = 452, px = rnd(W * 0.5f - pw * 0.5f), py = rnd(H * 0.5f - ph * 0.5f);
-        const float rowH = 52, y0 = py + 84;
-        const float btnX = px + pw - 196, btnM = btnX, btnP = px + pw - 86;
+        const float pw = std::min(W - 24.0f, 720.0f), ph = 488, px = rnd(W * 0.5f - pw * 0.5f), py = rnd(H * 0.5f - ph * 0.5f);
+        const float rowH = 43, y0 = py + 68;
+        const float btnM = px + pw - 206, btnP = px + pw - 92;
         for (int r = 0; r < 4; ++r) {
-            float ry = y0 + r * rowH + 8;
-            addButton(BTN_SET_FOV_MINUS + r * 2, btnM, ry, 42, 36, "-", 3, -1, true, false);
-            addButton(BTN_SET_FOV_MINUS + r * 2 + 1, btnP, ry, 42, 36, "+", 3, -1, true, false);
+            float ry = y0 + r * rowH + 4;
+            addButton(BTN_SET_FOV_MINUS + r * 2, btnM, ry, 40, 31, "-", 3, -1, true, false);
+            addButton(BTN_SET_FOV_MINUS + r * 2 + 1, btnP, ry, 40, 31, "+", 3, -1, true, false);
         }
-        // La 5e ligne (contrôles tactiles) utilise un bouton « Changer » à la place de -/+.
-        addButton(BTN_SET_TOUCHMODE, px + pw - 196, y0 + 4 * rowH + 8, 152, 36, "Changer", 3, -1, true, false);
-        addButton(BTN_SET_CLOSE, px + pw - 218, py + ph - 52, 190, 40, "Retour", 0, ICON_ARROW, true, true, "");
-        addButton(BTN_SET_RESET, px + 28, py + ph - 52, 210, 40, "Réinitialiser", 0, ICON_GEAR, true, false, "");
+        // Lignes 4 à 7 : interrupteurs (Changer / Basculer)
+        addButton(BTN_SET_TOUCHMODE, btnM, y0 + 4 * rowH + 4, 154, 31, "Changer", 3, -1, true, false);
+        addButton(BTN_SET_INVERTY, btnM, y0 + 5 * rowH + 4, 154, 31, "Basculer", 3, -1, true, false);
+        addButton(BTN_SET_LOD, btnM, y0 + 6 * rowH + 4, 154, 31, "Basculer", 3, -1, true, false);
+        addButton(BTN_SET_FX, btnM, y0 + 7 * rowH + 4, 154, 31, "Basculer", 3, -1, true, false);
+        addButton(BTN_SET_CLOSE, px + pw - 218, py + ph - 52, 190, 38, "Retour", 0, ICON_ARROW, true, true, "");
+        addButton(BTN_SET_RESET, px + 28, py + ph - 52, 210, 38, "Réinitialiser", 0, ICON_GEAR, true, false, "");
+    } else if (state_ == GameState::Atlas || state_ == GameState::Commands || state_ == GameState::Stats) {
+        const float pw = state_ == GameState::Atlas ? std::min(W - 24.0f, 900.0f) : (state_ == GameState::Commands ? std::min(W - 24.0f, 860.0f) : std::min(W - 24.0f, 640.0f));
+        const float ph = state_ == GameState::Atlas ? 470.0f : (state_ == GameState::Commands ? 420.0f : 468.0f);
+        const float px = rnd(W * 0.5f - pw * 0.5f), py = rnd(H * 0.5f - ph * 0.5f);
+        const bool inGame = settingsReturn_ != GameState::Title;
+        const int nTabs = inGame ? 3 : 2;
+        const float tw = 122, tg = 5, th = 32;
+        const float x0 = px + pw - 48 - 10 - (nTabs * tw + (nTabs - 1) * tg);
+        const float ty = py + 12;
+        addButton(BTN_ATLAS, x0, ty, tw, th, "Atlas", 2, ICON_EYE, true, false);
+        addButton(BTN_COMMANDS, x0 + (tw + tg), ty, tw, th, "Commandes", 2, ICON_BOOK, true, false);
+        if (inGame) addButton(BTN_STATS, x0 + (tw + tg) * 2, ty, tw, th, "Stats", 2, ICON_STAR, true, false);
+        for (auto& b : uiButtons_) if (b.style == 2) b.selected = (b.id == BTN_ATLAS && state_ == GameState::Atlas) || (b.id == BTN_COMMANDS && state_ == GameState::Commands) || (b.id == BTN_STATS && state_ == GameState::Stats);
+        addButton(BTN_SUB_CLOSE, px + pw - 48, py + 12, 36, 36, "", 3, ICON_CROSS, true, false);
     } else if (state_ == GameState::Worlds) {
         const float pw = std::min(W - 32.0f, 900.0f), ph = 478, px = rnd(W * 0.5f - pw * 0.5f), py = rnd(H * 0.5f - ph * 0.5f);
         addButton(BTN_WORLDS_CLOSE, px + pw - 52, py + 12, 38, 38, "", 3, ICON_CROSS, true, false);

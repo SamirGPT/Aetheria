@@ -33,12 +33,14 @@ struct EntityDraw {
 };
 
 struct ViewState {
-    const World* world = nullptr;
+    World* world = nullptr;
     CameraView cam;
     float timeOfDay = 0.5f;     // 0 = minuit, 0.25 = lever, 0.5 = midi, 0.75 = coucher
     float dayFactor = 1.0f;
     Vec3 fogColor{0.62f, 0.78f, 0.9f};
     float fogStart = 56.0f, fogEnd = 150.0f;
+    int nearRadiusChunks = 0;   // rayon des chunks détaillés (carré)
+    int farRadiusChunks = 0;    // rayon du LOD lointain (horizon)
     bool underwater = false;
     bool hasSelection = false;
     BlockPos selection;
@@ -51,6 +53,7 @@ struct ViewState {
     float healFlash = 0.0f;
     float domeTime = 0.0f;
     bool drawBeacons = true;
+    bool ambienceFx = true; // lucioles & pollen
     Vec3 echoPulsePos;      // pour un anneau d'onde au tissage
     float echoPulse = 0.0f; // 0 = inactif
     int entityCountHint = 0;
@@ -103,6 +106,8 @@ private:
     void buildCubeAndLineBuffers();
     void uploadMesh(GpuMesh& mesh, const std::vector<Vertex>& verts);
     void drawChunks(const ViewState& v, const Mat4& viewProj, bool water);
+    void drawFarTerrain(const ViewState& v, const Mat4& viewProj, bool water);
+    void rebuildFarTerrain(const ViewState& v);
     void drawSky(const ViewState& v);
     void drawEntities(const ViewState& v, const Mat4& viewProj);
     void drawParticles(const ViewState& v, const Mat4& viewProj);
@@ -130,6 +135,12 @@ private:
     GLuint atlasTex_ = 0, itemTex_ = 0, fontTex_ = 0, whiteTex_ = 0;
     // monde
     std::unordered_map<uint64_t, GpuMesh> solidMeshes_, waterMeshes_;
+    // LOD lointain : paysage grossier (cellules de 16×16, une par chunk) construit à partir de terrainAt.
+    GpuMesh farSolid_, farWater_;
+    uint64_t farKey_ = 0;
+    bool farBuilt_ = false;
+    std::vector<Vertex> farSolidCpu_, farWaterCpu_;
+    Vec3 tileAvg_[64]{}; // couleur moyenne de chaque tuile de l'atlas (pour le LOD lointain)
     GLuint skyVao_ = 0, skyVbo_ = 0;
     GLuint cubeVao_ = 0, cubeVbo_ = 0;
     GLuint lineVao_ = 0, lineVbo_ = 0;

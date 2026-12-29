@@ -24,6 +24,7 @@ void World::reset(uint32_t seed) {
 
 void World::clearWorldData() {
     chunks_.clear();
+    colCache_.clear();
     edits_.clear();
     beacons_.clear();
     skyRemoveQ_.clear(); skyAddQ_.clear(); blkRemoveQ_.clear(); blkAddQ_.clear();
@@ -274,6 +275,7 @@ bool World::setBlock(int x, int y, int z, uint8_t id, bool record) {
 
     // 2. change le bloc
     c->blocks[i] = id;
+    if (id != BLOCK_AIR && y > c->maxY) c->maxY = y;
     markBlockCellDirty(x, y, z);
 
     // 3. met à jour les balises
@@ -312,6 +314,7 @@ bool World::setBlockNoLight(int x, int y, int z, uint8_t id, bool record) {
     if (!c || !c->generated) return false;
     int i = c->idx(modPos(x, CHUNK_W), y, modPos(z, CHUNK_W));
     c->blocks[i] = id;
+    if (id != BLOCK_AIR && y > c->maxY) c->maxY = y;
     if (record) edits_[packPos(x, y, z)] = id;
     c->meshDirty = true;
     return true;
@@ -458,7 +461,7 @@ void World::forceGenerate(int cx, int cz) {
 
 void World::update(int centerCx, int centerCz, int renderDistance, float budgetMs) {
     double t0 = nowMs();
-    renderDistance = std::clamp(renderDistance, 2, 8);
+    renderDistance = std::clamp(renderDistance, 2, MAX_DETAIL_DIST);
     if (!streamingInit_ || centerCx != centerCx_ || centerCz != centerCz_ || renderDistance != renderDist_) {
         centerCx_ = centerCx; centerCz_ = centerCz; renderDist_ = renderDistance;
         rebuildStreamQueues();

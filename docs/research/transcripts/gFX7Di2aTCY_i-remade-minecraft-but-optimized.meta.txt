@@ -1,0 +1,8 @@
+url: https://youtu.be/gFX7Di2aTCY?si=m6xUofM1jbWVqWIn
+id: gFX7Di2aTCY
+title: ?
+author: ?
+backend: yt-dlp
+file: gFX7Di2aTCY.en.json3
+segments: 150
+lines: 128

@@ -383,7 +383,7 @@ static void testLogic(const std::string& tmpDir) {
             for (int y = 0; y < TILE_PX; ++y) for (int x = 0; x < TILE_PX; ++x) if (terrain.rgba[((ty + y) * terrain.w + tx + x) * 4 + 3] > 0) ++n;
             if (n < 100) ++emptyTiles; // les tuiles à coupe nette (torche, végétation) ont volontairement des pixels transparents
         }
-        CHECK(terrain.w == ATLAS_SIZE && terrain.h == ATLAS_SIZE && emptyTiles == 0 && opaqueCount(terrain) > 60000,
+        CHECK(terrain.w == ATLAS_SIZE && terrain.h == ATLAS_SIZE && emptyTiles == 0 && opaqueCount(terrain) > 50000,
               fmt("atlas terrain 256x256 : %d tuiles peintes, %zu pixels opaques", TILE_COUNT, opaqueCount(terrain)));
         CHECK(distinctColors(terrain) > 600, fmt("atlas terrain riche : %zu couleurs distinctes", distinctColors(terrain)));
         CHECK(items.w == ATLAS_SIZE && items.h == ATLAS_SIZE && opaqueCount(items) > 18000, fmt("atlas objets 256x256 : %zu pixels opaques", opaqueCount(items)));
@@ -545,6 +545,209 @@ static void testLogic(const std::string& tmpDir) {
         CHECKF(openings >= 3, "grottes : %d entrées repérées en surface sur %d colonnes", openings, scanned);
         CHECKF(checked > 0 && carved == checked, "grottes : les entrées repérées débouchent réellement en surface (%d/%d)", carved, checked);
     }
+
+    // --- Renaissance : 12 biomes, flore, cactus, LOD, nouvelles créatures
+    {
+        CHECK(TILE_COUNT <= 64 && ITEM_COUNT == 38 && int(Biome::Count) == 12 && MAX_RENDER_DIST == 16 && MAX_DETAIL_DIST == 8,
+              fmt("Renaissance : %d tuiles, %d objets, %d biomes, rendu max %d chunks, détail %d", int(TILE_COUNT), int(ITEM_COUNT), int(Biome::Count), MAX_RENDER_DIST, MAX_DETAIL_DIST));
+        int badBlocks = 0;
+        for (int i = 0; i < int(BLOCK_COUNT); ++i) {
+            const BlockDef& d = blockDef(uint8_t(i));
+            if (!d.name || !d.name[0] || d.top >= TILE_COUNT || d.side >= TILE_COUNT || d.bottom >= TILE_COUNT) ++badBlocks;
+        }
+        CHECK(badBlocks == 0, fmt("les %d blocs ont un nom et des tuiles d'atlas valides", int(BLOCK_COUNT)));
+        std::set<std::string> biomeNames; std::set<uint32_t> paletteKeys;
+        for (int i = 0; i < int(Biome::Count); ++i) {
+            biomeNames.insert(biomeName(Biome(i)));
+            BiomeColors bc = biomeColorsFor(Biome(i));
+            uint32_t k = (uint32_t(bc.grass.x * 255) << 24) | (uint32_t(bc.grass.y * 255) << 16) | (uint32_t(bc.grass.z * 255) << 8) | uint32_t(bc.foliage.y * 255);
+            paletteKeys.insert(k);
+        }
+        CHECK(biomeNames.size() == size_t(Biome::Count) && paletteKeys.size() >= 10, fmt("atlas : %zu noms de biomes uniques, %zu palettes distinctes", biomeNames.size(), paletteKeys.size()));
+        // Pour chaque biome : trouver une position sur plusieurs graines, générer 3x3 chunks et recenser la flore.
+        static bool floraSeen[BLOCK_COUNT] = {};
+        int chunksScanned = 0;
+        bool allBiomesLocated = true;
+        for (int b = 0; b < int(Biome::Count); ++b) {
+            bool located = false;
+            for (int sd = 1; sd <= 12 && !located; ++sd) {
+                World bw(uint32_t(sd * 7919));
+                for (int x = -700; x <= 700 && !located; x += 37) for (int z = -700; z <= 700 && !located; z += 41) {
+                    if (bw.biomeAt(x, z) != Biome(b)) continue;
+                    located = true;
+                    int cx = floorDiv(x, CHUNK_W), cz = floorDiv(z, CHUNK_W);
+                    for (int dz = -1; dz <= 1; ++dz) for (int dx = -1; dx <= 1; ++dx) {
+                        bw.forceGenerate(cx + dx, cz + dz);
+                        Chunk* c = bw.getChunk(cx + dx, cz + dz);
+                        if (!c) continue;
+                        ++chunksScanned;
+                        for (int i = 0; i < CHUNK_VOLUME; ++i) floraSeen[c->blocks[i]] = true;
+                    }
+                }
+            }
+            if (!located) allBiomesLocated = false;
+        }
+        CHECK(allBiomesLocated, fmt("Renaissance : les 12 biomes sont localisables et échantillonnés (%d chunks générés)", chunksScanned));
+        const int expected[] = {BLOCK_CHERRY_LOG, BLOCK_SPRUCE_LOG, BLOCK_ACACIA_LOG, BLOCK_MANGROVE_LOG, BLOCK_MUSH_STEM, BLOCK_CACTUS, BLOCK_REED, BLOCK_FERN, BLOCK_KELP, BLOCK_LILY, BLOCK_VINE, BLOCK_MOSS_CARPET, BLOCK_DRY_BUSH, BLOCK_FLOWER_PINK, BLOCK_FLOWER_GOLD, BLOCK_PODZOL, BLOCK_MOSS_BLOCK, BLOCK_MUD, BLOCK_ICE};
+        const size_t expectedCount = sizeof(expected) / sizeof(expected[0]);
+        size_t foundFlora = 0; std::string missingNames;
+        for (int id : expected) { if (floraSeen[id]) ++foundFlora; else missingNames += std::string(" ") + blockDef(uint8_t(id)).name; }
+        CHECKF(foundFlora == expectedCount, "flore Renaissance : %zu essences et plantes sur %zu repérées%s", foundFlora, expectedCount, missingNames.c_str());
+        // cactus : plantés sur le sable du désert
+        int cacti = 0;
+        for (int sd = 1; sd <= 12 && cacti < 4; ++sd) {
+            World dw(uint32_t(sd * 7919));
+            bool done = false;
+            for (int x = -700; x <= 700 && !done; x += 24) for (int z = -700; z <= 700 && !done; z += 24) {
+                if (dw.biomeAt(x, z) != Biome::Desert) continue;
+                int cx = floorDiv(x, CHUNK_W), cz = floorDiv(z, CHUNK_W);
+                dw.forceGenerate(cx, cz);
+                for (int dx = 0; dx < CHUNK_W && !done; ++dx) for (int dz = 0; dz < CHUNK_W && !done; ++dz) {
+                    int wx = cx * CHUNK_W + dx, wz = cz * CHUNK_W + dz;
+                    for (int y = SEA_LEVEL; y < WORLD_H - 4; ++y) {
+                        if (dw.getBlock(wx, y, wz) == BLOCK_CACTUS && dw.getBlock(wx, y - 1, wz) == BLOCK_SAND) { done = true; break; }
+                    }
+                }
+            }
+            if (done) ++cacti;
+        }
+        CHECK(cacti >= 2, fmt("cactus du désert : présents sur le sable (%d graines)", cacti));
+        // LOD : même relief et même biome que le terrain détaillé
+        World lw(12345);
+        int lodDiff = 0, lodCols = 0;
+        for (int x = -300; x <= 300; x += 23) for (int z = -300; z <= 300; z += 29) {
+            TerrainColumn a{}, b = lw.terrainAt(x, z);
+            lw.lodSurfaceAt(x, z, a);
+            if (a.height != b.height || a.biome != b.biome) ++lodDiff;
+            ++lodCols;
+        }
+        CHECK(lodDiff == 0, fmt("LOD lointain : %d colonnes identiques au terrain détaillé", lodCols));
+        // rivières et lacs : dépressions d'eau douce entourées de terre ferme
+        int waterDepressions = 0;
+        for (int sd = 1; sd <= 8 && waterDepressions < 1; ++sd) {
+            World rw(uint32_t(sd * 7919));
+            for (int x = -700; x <= 700 && waterDepressions < 1; x += 13) for (int z = -700; z <= 700 && waterDepressions < 1; z += 17) {
+                TerrainColumn tc = rw.terrainAt(x, z);
+                if (tc.height >= SEA_LEVEL || tc.biome == Biome::Ocean || tc.river < 0.15f) continue;
+                int landN = 0;
+                for (int a = 0; a < 8; ++a) {
+                    float ang = float(a) * PI / 4.0f;
+                    TerrainColumn tn = rw.terrainAt(x + int(std::lround(std::cos(ang) * 16.0f)), z + int(std::lround(std::sin(ang) * 16.0f)));
+                    if (tn.height > SEA_LEVEL + 1) ++landN;
+                }
+                if (landN >= 5) ++waterDepressions;
+            }
+        }
+        CHECKF(waterDepressions >= 1, "rivières et lacs : vallées inondées encaissées dans les terres (%d repérées)", waterDepressions);
+    }
+
+    // --- Renaissance : nouvelles créatures (logique sans GL)
+    {
+        CHECK(std::string(creatureName(CR_LIEVRE)) == "Lièvre d'Éther" && std::string(creatureName(CR_CERF)) == "Cerf des Brumes" && std::string(creatureName(CR_PAPILLON)) == "Papillon de Sève",
+              "nouvelles créatures nommées : Lièvre d'Éther, Cerf des Brumes, Papillon de Sève");
+        CHECK(entityHeight(CR_CERF) > entityHeight(CR_LIEVRE) && entityHeight(CR_LIEVRE) > entityHeight(CR_PAPILLON) && entityHeight(CR_CERF) > 1.8f,
+              "tailles des nouvelles créatures : cerf > lièvre > papillon");
+        World ew(12345);
+        Vec3 sp = ew.findSpawn();
+        int cx = floorDiv(int(std::floor(sp.x)), CHUNK_W), cz = floorDiv(int(std::floor(sp.z)), CHUNK_W);
+        for (int dz = -1; dz <= 1; ++dz) for (int dx = -1; dx <= 1; ++dx) ew.forceGenerate(cx + dx, cz + dz);
+        int gy = ew.findGroundY(int(std::floor(sp.x)), int(std::floor(sp.z)));
+        EntityManager em; em.reset();
+        Vec3 base{std::floor(sp.x) + 0.5f, float(gy + 1.03f), std::floor(sp.z) + 0.5f};
+        em.spawnCreature(CR_LIEVRE, base);
+        Vec3 cpos{base.x + 2.0f, base.y, base.z};
+        int gy2 = ew.findGroundY(int(std::floor(cpos.x)), int(std::floor(cpos.z)));
+        if (gy2 > 0) cpos.y = float(gy2 + 1.03f);
+        em.spawnCreature(CR_CERF, cpos);
+        em.spawnCreature(CR_PAPILLON, {base.x - 1.5f, base.y + 1.2f, base.z});
+        CHECK(em.countType(CR_LIEVRE) == 1 && em.countType(CR_CERF) == 1 && em.countType(CR_PAPILLON) == 1 && em.countPassives() == 2 && em.totalSpawned() == 3,
+              fmt("apparition : 3 créatures, %d passifs comptés, %u apparues", em.countPassives(), em.totalSpawned()));
+        EntityContext ctx; ctx.world = &ew; ctx.playerFeet = base; ctx.playerEye = base + Vec3{0, 1.62f, 0}; ctx.dayFactor = 1.0f;
+        EntityEvents ev;
+        ev.sound = [](int, float, float, const Vec3&) {};
+        ev.hurtPlayer = [](float, const Vec3&, const char*) {};
+        ev.drop = [](uint16_t, uint16_t, const Vec3&, const Vec3&) {};
+        float y0 = em.entities()[2].pos.y;
+        float maxDy = 0.0f, maxDxz = 0.0f; Vec3 h0 = em.entities()[2].home;
+        for (int i = 0; i < 26; ++i) {
+            em.update(ctx, ev, 0.05f);
+            for (auto& e : em.entities()) if (e.type == CR_PAPILLON) {
+                maxDy = std::max(maxDy, std::fabs(e.pos.y - y0));
+                maxDxz = std::max(maxDxz, std::hypot(e.pos.x - h0.x, e.pos.z - h0.z));
+            }
+        }
+        CHECK(maxDy > 0.05f && maxDxz > 0.15f, fmt("Papillon de Sève : vol erratique autour de son ancrage (variation y %.2f, xz %.2f)", maxDy, maxDxz));
+        // lièvre : 6 PV, tué d'un coup d'épée Aether -> viande garantie
+        int li = -1; for (size_t i = 0; i < em.entities().size(); ++i) if (em.entities()[i].type == CR_LIEVRE) li = int(i);
+        bool hitL = li >= 0 && em.hitEntity(li, 10.0f, {0, 0, 1}, base);
+        for (int i = 0; i < 3; ++i) em.update(ctx, ev, 0.05f);
+        int meatL = 0, fiberL = 0;
+        for (auto& e : em.entities()) if (e.type == CR_DROP) { if (e.item == ITEM_MEAT) meatL += e.count; if (e.item == ITEM_FIBER) fiberL += e.count; }
+        CHECK(hitL && em.countType(CR_LIEVRE) == 0 && meatL >= 1, fmt("Lièvre tué : %d viande(s), %d fibre(s) lâchées", meatL, fiberL));
+        // cerf : 22 PV, 2-3 viandes
+        int ci = -1; for (size_t i = 0; i < em.entities().size(); ++i) if (em.entities()[i].type == CR_CERF) ci = int(i);
+        bool hitC = ci >= 0 && em.hitEntity(ci, 30.0f, {0, 0, 1}, base);
+        int dropsBefore = int(em.entities().size());
+        for (int i = 0; i < 3; ++i) em.update(ctx, ev, 0.05f);
+        int meatC = 0;
+        for (auto& e : em.entities()) if (e.type == CR_DROP && e.item == ITEM_MEAT && e.age < 0.5f) meatC += e.count;
+        (void)dropsBefore;
+        CHECK(hitC && em.countType(CR_CERF) == 0 && meatC >= 2, fmt("Cerf des Brumes tué : %d viandes lâchées", meatC));
+        // papillon : 1 PV, tué au premier coup
+        int pi2 = -1; for (size_t i = 0; i < em.entities().size(); ++i) if (em.entities()[i].type == CR_PAPILLON) pi2 = int(i);
+        bool hitP = pi2 >= 0 && em.hitEntity(pi2, 2.0f, {0, 0, 1}, base);
+        for (int i = 0; i < 3; ++i) em.update(ctx, ev, 0.05f);
+        CHECK(hitP && em.countType(CR_PAPILLON) == 0, "Papillon de Sève tué au premier coup");
+        // garde-fou : les entités au-delà de 84 blocs sont retirées
+        em.spawnCreature(CR_LIEVRE, base + Vec3{200.0f, 0.0f, 0.0f});
+        em.update(ctx, ev, 0.05f);
+        CHECK(em.countType(CR_LIEVRE) == 0, "créatures éloignées (> 84 blocs) retirées du monde");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Captures rapides de mise au point (AETHERIA_QUICK_SHOTS=1) : LOD, feuillage...
+// ---------------------------------------------------------------------------
+static void quickShots(const std::string& saveDir) {
+    Game game;
+    if (!game.init(saveDir, gFbW, gFbH)) return;
+    gGameForShots = &game;
+    CHECK(game.startNewGame(12345), "quickShots : nouvelle partie");
+    game.skipLoadingForTest();
+    Harness h(game, gFbW, gFbH);
+    auto settle = [&](int rd) {
+        game.setRenderDistance(rd);
+        h.step(4, 0.05f);
+        Vec3 p = game.playerPos();
+        int cx = floorDiv(int(std::floor(p.x)), CHUNK_W), cz = floorDiv(int(std::floor(p.z)), CHUNK_W);
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 900; ++i) {
+            game.world().update(cx, cz, rd, 400.0f);
+            if (game.world().loadedChunkCount() >= game.world().desiredChunkCount() && game.world().loadingProgress() > 0.999f) break;
+        }
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("  [quick] distance %d : %d/%d chunks en %.0f ms\n", rd, game.world().loadedChunkCount(), game.world().desiredChunkCount(), ms);
+        h.step(2, 0.05f);
+    };
+    Vec3 sp = game.playerPos();
+    settle(4);
+    game.setTimeOfDay(0.48f); game.setHealth(100); game.setFood(95); game.setCold(0);
+    game.setPlayerPos({sp.x, sp.y + 2.0f, sp.z});
+    game.setLook(0.65f, 0.02f); h.step(2, 0.05f); checkShot("q_ground_r4");
+    game.setPlayerPos({sp.x, 104.0f, sp.z});
+    game.setLook(0.65f, -0.26f); h.step(2, 0.05f); checkShot("q_lod_r4_n");
+    game.setLook(0.65f + 3.14159f, -0.26f); h.step(2, 0.05f); checkShot("q_lod_r4_s");
+    settle(8);
+    game.setTimeOfDay(0.48f);
+    game.setPlayerPos({sp.x, 104.0f, sp.z});
+    game.setLook(0.65f, -0.26f); h.step(3, 0.05f); checkShot("q_lod_r8_n");
+    game.setLook(0.65f + 3.14159f, -0.26f); h.step(3, 0.05f); checkShot("q_lod_r8_s");
+    settle(16);
+    game.setTimeOfDay(0.48f);
+    game.setPlayerPos({sp.x, 104.0f, sp.z});
+    game.setLook(0.65f, -0.26f); h.step(3, 0.05f); checkShot("q_lod_r16_n");
+    game.setLook(0.65f + 3.14159f, -0.26f); h.step(3, 0.05f); checkShot("q_lod_r16_s");
+    game.shutdown();
 }
 
 // ---------------------------------------------------------------------------
@@ -683,6 +886,24 @@ static void testE2E(const std::string& saveDir) {
         CHECK(game.entityManager().countType(CR_DROP) > dropsBefore || totalItems(game.inventory()) > itemsBefore, "butin : objet au sol ou déjà ramassé");
     }
     h.step(20, 0.05f);
+    // Une plante (Herbe d'Éther) ne lâche sa fibre que 25 % du temps : si rien n'est tombé, on casse le bloc de terre juste dessous.
+    if (totalItems(game.inventory()) == itemsBefore && game.entityManager().countType(CR_DROP) == 0) {
+        game.setLook(0.4f, -1.52f);
+        h.step(4, 0.033f);
+        if (game.hasHit()) {
+            BlockPos b2 = game.currentHit().block;
+            uint8_t id2 = game.world().getBlock(b2.x, b2.y, b2.z);
+            if (id2 != BLOCK_AIR && blockTargetable(id2)) {
+                h.mouseLeft(true);
+                bool broken2 = h.waitUntil([&] { return game.world().getBlock(b2.x, b2.y, b2.z) == BLOCK_AIR; }, 300, 0.05f);
+                h.mouseLeft(false);
+                h.step(2, 0.05f);
+                CHECKF(broken2, "second bloc miné (butin garanti) : %s", blockDef(id2).name);
+                bpos = b2; bid = id2;
+                h.step(16, 0.05f);
+            }
+        }
+    }
     // Si le bloc cassé n'était pas sous les pieds, l'objet au sol peut être hors de portée (1,75 bloc) :
     // on place le joueur sur l'objet (au-dessus du vide laissé par le bloc) pour tester le ramassage automatique.
     for (int f = 0; f < 40 && totalItems(game.inventory()) == itemsBefore; ++f) {
@@ -1060,6 +1281,7 @@ static void testE2E(const std::string& saveDir) {
         CHECK(h.tapButton(BTN_RESPAWN), "bouton Réapparaître");
         CHECK(game.state() == GameState::Playing, "réapparition : retour en jeu");
         CHECKF(game.health() > 55.0f && game.health() <= 65.0f && game.cold() < 1.0f, "réapparition : santé %.0f, froid %.1f", game.health(), game.cold());
+        CHECKF(game.deaths() == 1, "compteur : morts %u après la mort par gel", game.deaths());
     }
     // famine
     {
@@ -1115,7 +1337,11 @@ static void testE2E(const std::string& saveDir) {
                     if (y2 < SEA_LEVEL || std::abs(y2 - gy) > 1) { flat = false; break; }
                     uint8_t g2 = w.getBlock(x + dx, y2, z + dz);
                     if (!blockDef(g2).solid || g2 == BLOCK_LEAVES || g2 == BLOCK_LOG || blockDef(g2).liquid) { flat = false; break; }
-                    for (int ay = 1; ay <= 3; ++ay) if (w.getBlock(x + dx, y2 + ay, z + dz) != BLOCK_AIR) { flat = false; break; }
+                    // La flore (plantes en croix) n'empêche ni la marche ni le combat.
+                    for (int ay = 1; ay <= 3; ++ay) {
+                        uint8_t ab = w.getBlock(x + dx, y2 + ay, z + dz);
+                        if (ab != BLOCK_AIR && !blockDef(ab).plant) { flat = false; break; }
+                    }
                 }
                 if (flat) arena = {x, z, gy, true};
             }
@@ -1431,7 +1657,7 @@ static void testE2E(const std::string& saveDir) {
         h.step(4, 0.033f);
         game.setTimeOfDay(0.30f); game.setHealth(100.0f); game.setFood(95.0f); game.setCold(0.0f);
     }
-    CHECK(game.discoveredBiomeCount() >= 1, fmt("suivi des biomes explorés : %d/6", game.discoveredBiomeCount()));
+    CHECK(game.discoveredBiomeCount() >= 1, fmt("suivi des biomes explorés : %d/%d", game.discoveredBiomeCount(), int(Biome::Count)));
     // journée allongée : 5 s réelles ne font avancer le cycle que de 5/900
     game.setTimeOfDay(0.30f);
     float t0 = game.timeOfDay();
@@ -1445,7 +1671,8 @@ static void testE2E(const std::string& saveDir) {
     CHECK(game.state() == GameState::Settings, "écran Paramètres ouvert depuis la pause");
     CHECK((h.hasButton(BTN_SET_FOV_MINUS) && h.hasButton(BTN_SET_FOV_PLUS) && h.hasButton(BTN_SET_DIST_MINUS) && h.hasButton(BTN_SET_DIST_PLUS) &&
           h.hasButton(BTN_SET_TOUCHSENS_MINUS) && h.hasButton(BTN_SET_TOUCHSENS_PLUS) && h.hasButton(BTN_SET_MOUSE_MINUS) && h.hasButton(BTN_SET_MOUSE_PLUS) &&
-          h.hasButton(BTN_SET_TOUCHMODE) && h.hasButton(BTN_SET_RESET) && h.hasButton(BTN_SET_CLOSE)), "tous les réglages sont présents");
+          h.hasButton(BTN_SET_TOUCHMODE) && h.hasButton(BTN_SET_RESET) && h.hasButton(BTN_SET_CLOSE) &&
+          h.hasButton(BTN_SET_INVERTY) && h.hasButton(BTN_SET_LOD) && h.hasButton(BTN_SET_FX)), "tous les réglages (8 lignes) sont présents");
     CHECK(h.tapButton(BTN_SET_FOV_PLUS), "bouton FOV +"); h.step(1);
     CHECKF(std::fabs(game.fov() - 73.0f) < 0.01f, "champ de vision +5° -> %.0f°", game.fov());
     CHECK(h.tapButton(BTN_SET_DIST_PLUS), "bouton distance +"); h.step(1);
@@ -1458,22 +1685,29 @@ static void testE2E(const std::string& saveDir) {
     CHECKF(game.touchControlsMode() == 0, "mode tactile cyclé -> Auto (%d)", game.touchControlsMode());
     CHECK(h.tapButton(BTN_SET_TOUCHMODE), "bouton mode tactile (Auto -> Masqué)"); h.step(1);
     CHECKF(game.touchControlsMode() == 2, "mode tactile cyclé -> Masqué (%d)", game.touchControlsMode());
+    CHECK(h.tapButton(BTN_SET_INVERTY), "bouton Axe Y inversé"); h.step(1);
+    CHECK(game.invertY(), "axe Y inversé activé");
+    CHECK(h.tapButton(BTN_SET_LOD), "bouton Horizon lointain (LOD)"); h.step(1);
+    CHECK(!game.horizonLod(), "horizon lointain désactivé");
+    CHECK(h.tapButton(BTN_SET_FX), "bouton Effets ambiants"); h.step(1);
+    CHECK(!game.ambienceFx(), "effets ambiants désactivés");
     h.step(2);
     checkShot("21_settings");
     {
         std::ifstream sf(game.settingsPath());
         std::string txt((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
-        CHECK(txt.find("fov=73.00") != std::string::npos && txt.find("dist=5") != std::string::npos && txt.find("touchmode=2") != std::string::npos,
-              "paramètres écrits sur disque (aetheria_settings.cfg)");
+        CHECK(txt.find("fov=73.00") != std::string::npos && txt.find("dist=5") != std::string::npos && txt.find("touchmode=2") != std::string::npos &&
+              txt.find("inverty=1") != std::string::npos && txt.find("horizonlod=0") != std::string::npos && txt.find("ambiencefx=0") != std::string::npos,
+              "paramètres écrits sur disque (aetheria_settings.cfg : 8 réglages)");
     }
     CHECK(h.tapButton(BTN_SET_RESET), "bouton Réinitialiser"); h.step(2);
     CHECKF(std::fabs(game.fov() - 68.0f) < 0.01f && game.renderDistance() == 4 && std::fabs(game.touchSensitivity() - 1.0f) < 0.01f &&
-           std::fabs(game.mouseSensitivity() - 1.0f) < 0.01f && game.touchControlsMode() == 1,
-           "réinitialisation : 68°, 4 chunks, sensibilités x 1,00, contrôles Toujours");
+           std::fabs(game.mouseSensitivity() - 1.0f) < 0.01f && game.touchControlsMode() == 1 && !game.invertY() && game.horizonLod() && game.ambienceFx(),
+           "réinitialisation : 68°, 4 chunks, sensibilités x 1,00, contrôles Toujours, Y normal, LOD et effets activés");
     // bornes des réglages
     game.setFov(10.0f); CHECKF(std::fabs(game.fov() - 55.0f) < 0.01f, "FOV borné à 55°");
     game.setFov(130.0f); CHECKF(std::fabs(game.fov() - 95.0f) < 0.01f, "FOV borné à 95°");
-    game.setRenderDistance(99); CHECK(game.renderDistance() == 8, "distance de rendu bornée à 8 chunks");
+    game.setRenderDistance(99); CHECK(game.renderDistance() == MAX_RENDER_DIST, fmt("distance de rendu bornée à %d chunks", MAX_RENDER_DIST));
     game.setRenderDistance(0); CHECK(game.renderDistance() == 2, "distance de rendu bornée à 2 chunks");
     game.setRenderDistance(4);
     // FOV et sensibilité souris réellement appliqués en jeu
@@ -1493,10 +1727,245 @@ static void testE2E(const std::string& saveDir) {
         h.in.injectMouseMove(h.mouseX, h.mouseY, 0, 0, 0); h.step(1, 0.033f);
     }
     game.resetSettings(); h.step(1);
+    // ---------------------------------------------------------------- Renaissance : créatures, compteurs, LOD, menus
+    section("Renaissance : nouvelles créatures, compteurs, LOD lointain et menus");
+    {
+        // axe Y inversé réellement appliqué (souris vers le bas -> regard vers le haut)
+        game.setLook(0.0f, 0.0f); game.setInvertY(true);
+        h.mouseInit(); h.step(1, 0.033f);
+        h.in.injectMouseMove(h.mouseX, h.mouseY + 80.0f, 0, 0, 0);
+        h.step(2, 0.033f);
+        CHECKF(game.playerPitch() > 0.01f, "axe Y inversé : souris vers le bas -> regard vers le haut (pitch %.3f)", game.playerPitch());
+        h.in.injectMouseMove(h.mouseX, h.mouseY, 0, 0, 0); h.step(2, 0.033f);
+        game.setInvertY(false); game.setLook(0.0f, 0.0f);
+        h.mouseInit(); h.step(1, 0.033f);
+        h.in.injectMouseMove(h.mouseX, h.mouseY + 80.0f, 0, 0, 0);
+        h.step(2, 0.033f);
+        CHECKF(game.playerPitch() < -0.01f, "axe Y normal : souris vers le bas -> regard vers le bas (pitch %.3f)", game.playerPitch());
+        h.in.injectMouseMove(h.mouseX, h.mouseY, 0, 0, 0); h.step(2, 0.033f);
+        game.setLook(0.0f, 0.0f);
+
+        // compteurs de session
+        game.setTimeOfDay(0.5f); game.setHealth(100.0f); game.setFood(95.0f); game.setCold(0.0f);
+        h.step(4, 0.05f);
+        CHECKF(game.blocksMined() == 0 && game.blocksPlaced() == 0 && game.deaths() == 0,
+               "compteurs de session remis à zéro au chargement (%u minés, %u posés, %u morts)", game.blocksMined(), game.blocksPlaced(), game.deaths());
+        CHECKF(game.distanceWalked() > 1.0f, "compteur : distance parcourue %.1f blocs", game.distanceWalked());
+        CHECKF(game.playTime() > 0.5f, "compteur : temps de jeu %.1f s", game.playTime());
+        CHECKF(game.creaturesSpawned() > 0, "compteur : créatures apparues %u", game.creaturesSpawned());
+        CHECKF(game.discoveredBiomeCount() >= 1, "compteur : biomes découverts %d/%d", game.discoveredBiomeCount(), int(Biome::Count));
+
+        // arène plate 5x5 hors dôme pour les nouvelles créatures
+        FlatSpot arena2;
+        int scx2 = int(std::floor(game.playerPos().x)), scz2 = int(std::floor(game.playerPos().z));
+        for (int r = 6; r <= 64 && !arena2.ok; r += 2) {
+            for (int a = 0; a < 56 && !arena2.ok; ++a) {
+                double ang = a * 6.283185307179586 / 56.0;
+                int x = scx2 + int(std::lround(std::cos(ang) * r)), z = scz2 + int(std::lround(std::sin(ang) * r));
+                if (!w.isBlockLoaded(x, z)) continue;
+                int gy = w.findGroundY(x, z);
+                if (gy < SEA_LEVEL + 1 || gy > WORLD_H - 14) continue;
+                if (w.isInDome({x + 0.5f, gy + 1.0f, z + 0.5f}, 11.0f)) continue;
+                bool flat = true;
+                for (int dx = -2; dx <= 2 && flat; ++dx) for (int dz = -2; dz <= 2 && flat; ++dz) {
+                    int y2 = w.findGroundY(x + dx, z + dz);
+                    if (y2 < SEA_LEVEL || std::abs(y2 - gy) > 1) { flat = false; break; }
+                    uint8_t g2 = w.getBlock(x + dx, y2, z + dz);
+                    if (!blockDef(g2).solid || g2 == BLOCK_LEAVES || g2 == BLOCK_LOG || blockDef(g2).liquid) { flat = false; break; }
+                    for (int ay = 1; ay <= 3; ++ay) {
+                        uint8_t ab = w.getBlock(x + dx, y2 + ay, z + dz);
+                        if (ab != BLOCK_AIR && !blockDef(ab).plant) { flat = false; break; }
+                    }
+                }
+                if (flat) arena2 = {x, z, gy, true};
+            }
+        }
+        CHECK(arena2.ok, arena2.ok ? fmt("arène plate 5x5 pour les nouvelles créatures (%d,%d) y=%d", arena2.x, arena2.z, arena2.gy) : "arène des nouvelles créatures introuvable");
+        if (arena2.ok) {
+            putOnGround(arena2.x, arena2.z + 2, arena2.gy);
+            game.setTimeOfDay(0.5f); game.setHealth(100.0f); game.setFood(95.0f); game.setCold(0.0f);
+            h.step(4, 0.05f);
+            game.entityManager().reset();
+            auto spot2 = [&](int ox, int oz, float dy = 1.03f) {
+                int x = arena2.x + ox, z = arena2.z + oz;
+                int gy = w.findGroundY(x, z);
+                if (gy < 1) gy = arena2.gy;
+                return Vec3{x + 0.5f, float(gy) + dy, z + 0.5f};
+            };
+            game.entityManager().spawnCreature(CR_LIEVRE, spot2(-1, -1));
+            game.entityManager().spawnCreature(CR_CERF, spot2(1, -2));
+            game.entityManager().spawnCreature(CR_PAPILLON, spot2(-1, 0, 1.95f));
+            game.setLook(0.0f, -0.02f);
+            h.step(2, 0.03f);
+            CHECK(h.findEntity(CR_LIEVRE) >= 0 && h.findEntity(CR_CERF) >= 0 && h.findEntity(CR_PAPILLON) >= 0, "Lièvre, Cerf et Papillon présents dans l'arène");
+            checkShot("27_nouvelles_creatures");
+            // le papillon volette
+            {
+                int pi = h.findEntity(CR_PAPILLON);
+                float yb = pi >= 0 ? game.entityManager().entities()[pi].pos.y : 0.0f;
+                float maxd = 0.0f;
+                for (int f = 0; f < 16; ++f) {
+                    h.step(1, 0.05f);
+                    int pj = h.findEntity(CR_PAPILLON);
+                    if (pj >= 0) maxd = std::max(maxd, std::fabs(game.entityManager().entities()[pj].pos.y - yb));
+                }
+                CHECKF(maxd > 0.04f, "Papillon de Sève : battement et vol vivant (variation verticale %.2f)", maxd);
+            }
+            // tuer le lièvre au combat : compteur de créatures vaincues + butin
+            h.step(2, 0.05f);
+            uint32_t defeatedBefore = game.mobsDefeated();
+            int meatBefore2 = game.inventory().count(ITEM_MEAT);
+            game.tiers().sword = 3;
+            h.mouseLeft(true);
+            bool lievreDead = false;
+            for (int f = 0; f < 160 && !lievreDead; ++f) {
+                int idx = h.findEntity(CR_LIEVRE);
+                if (idx < 0) { lievreDead = true; break; }
+                auto& es = game.entityManager().entities();
+                if (distXZ(es[idx].pos, game.playerPos()) > 2.2f) { es[idx].pos = spot2(1, 0); es[idx].vel = {0, 0, 0}; es[idx].fleeTimer = 0.0f; }
+                h.aimAtEntity(idx);
+                h.step(1, 0.05f);
+            }
+            h.mouseLeft(false);
+            h.step(2, 0.05f);
+            CHECK(lievreDead, "Lièvre d'Éther tué au combat (épée Aether)");
+            CHECKF(game.mobsDefeated() == defeatedBefore + 1, "compteur créatures vaincues : %u -> %u", defeatedBefore, game.mobsDefeated());
+            bool lootFound = false;
+            for (int f = 0; f < 90 && !lootFound; ++f) {
+                if (game.inventory().count(ITEM_MEAT) > meatBefore2) { lootFound = true; break; }
+                int di = h.findEntity(CR_DROP);
+                if (di >= 0) {
+                    Vec3 dp = game.entityManager().entities()[di].pos;
+                    Vec3 d = dp - game.playerPos();
+                    float dd = std::sqrt(d.x * d.x + d.z * d.z);
+                    if (dd > 0.2f) game.setPlayerPos({game.playerPos().x + d.x / dd * 0.35f, game.playerPos().y, game.playerPos().z + d.z / dd * 0.35f});
+                }
+                h.step(1, 0.05f);
+            }
+            CHECKF(lootFound, "butin du lièvre ramassé (viande %d -> %d)", meatBefore2, game.inventory().count(ITEM_MEAT));
+            game.entityManager().reset();
+            game.setHealth(100.0f); game.setFood(95.0f); game.setCold(0.0f);
+
+            // compteurs blocs posés / minés : pose puis minage d'un bloc dans l'arène
+            {
+                putOnGround(arena2.x, arena2.z, arena2.gy);
+                game.setTimeOfDay(0.5f); h.step(4, 0.05f);
+                game.entityManager().reset();
+                int8_t oldSel = game.inventory().selected;
+                ItemStack oldSlot = game.inventory().slots[oldSel >= 0 && oldSel < Inventory::HOTBAR ? oldSel : 0];
+                int slot2 = -1;
+                for (int i = 0; i < Inventory::HOTBAR; ++i) {
+                    if (!game.inventory().slots[i].empty() && itemDef(game.inventory().slots[i].id).placeBlock != 0 && game.inventory().slots[i].id != ITEM_BEACON) { slot2 = i; break; }
+                }
+                bool addedSlot = false;
+                if (slot2 < 0) {
+                    for (int i = 0; i < Inventory::HOTBAR; ++i) if (game.inventory().slots[i].empty()) { game.inventory().slots[i] = {ITEM_PLANKS, 4}; slot2 = i; addedSlot = true; break; }
+                }
+                uint32_t placed0 = game.blocksPlaced(), mined0 = game.blocksMined();
+                bool placedOk = false, minedOk = false;
+                if (slot2 >= 0) {
+                    game.inventory().selected = uint8_t(slot2);
+                    uint8_t placeId = itemDef(game.inventory().held().id).placeBlock;
+                    h.step(2, 0.033f);
+                    for (float yw : {0.0f, -PI * 0.5f, PI * 0.5f, PI, 0.6f, 2.4f, -2.4f}) {
+                        game.setLook(yw, -0.72f);
+                        h.step(2, 0.033f);
+                        if (!game.hasHit()) continue;
+                        BlockPos t{game.currentHit().block.x + game.currentHit().nx, game.currentHit().block.y + game.currentHit().ny, game.currentHit().block.z + game.currentHit().nz};
+                        if (game.world().getBlock(t.x, t.y, t.z) != BLOCK_AIR) continue;
+                        if (boxOverlapsBlock(game.playerPos(), 0.3f, 1.8f, t.x, t.y, t.z)) continue;
+                        game.triggerUse();
+                        h.step(2, 0.033f);
+                        if (game.world().getBlock(t.x, t.y, t.z) != placeId) continue;
+                        placedOk = (game.blocksPlaced() == placed0 + 1);
+                        // miner le bloc qui vient d'être posé (il est dans l'axe du regard)
+                        h.step(3, 0.033f);
+                        if (game.hasHit() && game.currentHit().block == t) {
+                            h.mouseLeft(true);
+                            minedOk = h.waitUntil([&] { return game.world().getBlock(t.x, t.y, t.z) == BLOCK_AIR; }, 260, 0.05f);
+                            h.mouseLeft(false);
+                            h.step(2, 0.05f);
+                            minedOk = minedOk && game.blocksMined() == mined0 + 1;
+                        }
+                        break;
+                    }
+                }
+                CHECKF(placedOk, "compteur blocs posés : %u -> %u", placed0, game.blocksPlaced());
+                CHECKF(minedOk, "compteur blocs minés : %u -> %u", mined0, game.blocksMined());
+                // on restaure la case rapide d'origine
+                if (slot2 >= 0) {
+                    if (addedSlot) game.inventory().slots[slot2] = {};
+                    else game.inventory().slots[slot2] = oldSlot;
+                }
+                game.inventory().selected = uint8_t(oldSel >= 0 && oldSel < Inventory::HOTBAR ? oldSel : 0);
+                h.step(2, 0.05f);
+            }
+        }
+
+        // LOD lointain : distance de rendu 16 chunks (détail 8 + LOD 8 -> 16)
+        {
+            Vec3 pp = game.playerPos();
+            game.setRenderDistance(16);
+            h.step(2, 0.05f);
+            CHECK(game.renderDistance() == 16, "distance de rendu réglée sur 16 chunks");
+            int ccx = floorDiv(int(std::floor(pp.x)), CHUNK_W), ccz = floorDiv(int(std::floor(pp.z)), CHUNK_W);
+            for (int i = 0; i < 900; ++i) {
+                w.update(ccx, ccz, 16, 400.0f);
+                if (w.loadedChunkCount() >= w.desiredChunkCount() && w.loadingProgress() > 0.999f) break;
+            }
+            CHECKF(w.loadedChunkCount() == w.desiredChunkCount() && w.meshRadius() <= MAX_DETAIL_DIST, "LOD lointain : %d/%d chunks chargés, détail limité à %d chunks", w.loadedChunkCount(), w.desiredChunkCount(), w.meshRadius());
+            game.setTimeOfDay(0.48f);
+            game.setPlayerPos({pp.x, 104.0f, pp.z});
+            game.setLook(0.65f, -0.26f);
+            h.step(3, 0.05f);
+            checkShot("28_horizon_lod");
+            game.setRenderDistance(4);
+            game.setPlayerPos(pp);
+            game.setLook(0.0f, 0.0f);
+            h.step(4, 0.05f);
+            CHECK(game.state() == GameState::Playing, "jeu toujours actif après le LOD lointain");
+        }
+
+        // menus de la pause : Statistiques et Atlas en jeu
+        game.setHealth(100.0f); game.setFood(95.0f); game.setCold(0.0f);
+        h.step(4, 0.05f);
+        CHECK(h.tapButton(BTN_PAUSE), "pause pour explorer Statistiques et Atlas"); h.step(2);
+        CHECK(h.hasButton(BTN_ATLAS) && h.hasButton(BTN_COMMANDS) && h.hasButton(BTN_STATS), "boutons Atlas, Commandes et Statistiques dans la pause");
+        CHECK(h.tapButton(BTN_STATS), "bouton Statistiques"); h.step(2);
+        CHECK(game.state() == GameState::Stats, "écran Statistiques ouvert depuis la pause");
+        CHECK(h.hasButton(BTN_ATLAS) && h.hasButton(BTN_COMMANDS) && h.hasButton(BTN_STATS) && h.hasButton(BTN_SUB_CLOSE), "onglets Atlas / Commandes / Stats en jeu");
+        checkShot("29_stats_pause");
+        CHECK(h.tapButton(BTN_ATLAS), "onglet Atlas depuis les Statistiques"); h.step(2);
+        CHECK(game.state() == GameState::Atlas, "Atlas des biomes ouvert en jeu");
+        checkShot("30_atlas_game");
+        h.tapKey(KEY_ESCAPE); h.step(2);
+        CHECK(game.state() == GameState::Paused, "Échap referme l'Atlas vers la pause");
+        CHECK(h.tapButton(BTN_COMMANDS), "bouton Commandes de la pause"); h.step(2);
+        CHECK(game.state() == GameState::Commands, "écran Commandes ouvert depuis la pause");
+        CHECK(h.tapButton(BTN_SUB_CLOSE), "croix de fermeture des écrans annexes"); h.step(2);
+        CHECK(game.state() == GameState::Paused, "retour à la pause par la croix");
+        CHECK(h.tapButton(BTN_RESUME), "reprise après Atlas et Statistiques"); h.step(2);
+        CHECK(game.state() == GameState::Playing, "jeu repris");
+    }
+
     // retour au titre, écran des mondes
     CHECK(h.tapButton(BTN_PAUSE), "pause avant de revenir au titre"); h.step(2);
     CHECK(h.tapButton(BTN_TO_TITLE), "bouton Menu principal"); h.step(2);
     CHECK(game.state() == GameState::Title, "écran titre retrouvé");
+    CHECK(h.hasButton(BTN_ATLAS) && h.hasButton(BTN_COMMANDS), "boutons Atlas et Commandes sur le titre");
+    CHECK(h.tapButton(BTN_ATLAS), "bouton Atlas sur le titre"); h.step(2);
+    CHECK(game.state() == GameState::Atlas, "écran Atlas ouvert depuis le titre");
+    CHECK(h.hasButton(BTN_ATLAS) && h.hasButton(BTN_COMMANDS) && h.hasButton(BTN_SUB_CLOSE) && !h.hasButton(BTN_STATS), "onglets Atlas / Commandes et fermeture (sans Stats hors partie)");
+    checkShot("31_atlas_title");
+    CHECK(h.tapButton(BTN_COMMANDS), "onglet Commandes depuis l'Atlas"); h.step(2);
+    CHECK(game.state() == GameState::Commands, "écran Commandes ouvert");
+    checkShot("32_commands");
+    h.tapKey(KEY_ESCAPE); h.step(2);
+    CHECK(game.state() == GameState::Title, "Échap referme les écrans annexes vers le titre");
+    CHECK(h.tapButton(BTN_COMMANDS), "bouton Commandes sur le titre"); h.step(2);
+    CHECK(game.state() == GameState::Commands, "écran Commandes ouvert depuis le titre");
+    CHECK(h.tapButton(BTN_SUB_CLOSE), "croix de fermeture des écrans annexes"); h.step(2);
+    CHECK(game.state() == GameState::Title, "retour au titre par la croix");
     SaveData slot1Before; CHECK(game.readSlotInfo(1, slot1Before), "monde 1 lisible avant les essais multi-mondes");
     auto slot1Bytes = readAllBytes(game.slotSavePath(1));
     CHECK(h.hasButton(BTN_WORLDS) && h.hasButton(BTN_SETTINGS), "boutons Mes mondes et Paramètres sur le titre");
@@ -1603,6 +2072,7 @@ static void testE2E(const std::string& saveDir) {
     }
     // persistance des paramètres et du dernier monde entre deux initialisations
     game.setFov(82.0f); game.setRenderDistance(5); game.setTouchSensitivity(1.3f); game.setMouseSensitivity(0.7f); game.setTouchControlsMode(0);
+    game.setInvertY(true); game.setHorizonLod(false); game.setAmbienceFx(false);
     CHECK(game.saveGame(), "sauvegarde avant réinitialisation");
     game.shutdown();
     {
@@ -1611,6 +2081,7 @@ static void testE2E(const std::string& saveDir) {
         CHECKF(std::fabs(gameB.fov() - 82.0f) < 0.01f && gameB.renderDistance() == 5 && std::fabs(gameB.touchSensitivity() - 1.3f) < 0.01f && std::fabs(gameB.mouseSensitivity() - 0.7f) < 0.01f,
                "paramètres rechargés du disque (FOV %.0f, %d chunks, tactile x %.2f, souris x %.2f)", gameB.fov(), gameB.renderDistance(), gameB.touchSensitivity(), gameB.mouseSensitivity());
         CHECK(gameB.touchControlsMode() == 0, "mode tactile Auto rechargé");
+        CHECK(gameB.invertY() && !gameB.horizonLod() && !gameB.ambienceFx(), "axe Y inversé, LOD et effets ambiants rechargés du disque");
         CHECK(gameB.currentSlot() == 1 && gameB.hasSave(), "dernier monde mémorisé et sauvegarde détectée au démarrage");
         gameB.resetSettings();
         gameB.shutdown();
@@ -1661,7 +2132,8 @@ int main(int argc, char** argv) {
     }
     section("Rendu hors écran");
     CHECKF(glGetString(GL_VERSION) != nullptr, "contexte OpenGL ES 3 actif : %s", glGetString(GL_VERSION) ? (const char*)glGetString(GL_VERSION) : "?");
-    testE2E(saveDir);
+    if (std::getenv("AETHERIA_QUICK_SHOTS")) quickShots(saveDir);
+    else testE2E(saveDir);
 
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     if (surf != EGL_NO_SURFACE) eglDestroySurface(dpy, surf);

@@ -1,0 +1,132 @@
+# ? — ?
+# https://youtu.be/gFX7Di2aTCY?si=m6xUofM1jbWVqWIn
+# piste gFX7Di2aTCY.en.json3
+
+[00:00] Since I started working on this Minecraft clone, I had a few goals in mind, I wanted
+[00:04] it to be a finished product and work multi-player, I wanted it to have nice shaders, and I also
+[00:09] wanted it to run well on older hardware.
+[00:12] So today I will finally talk about both the smart optimizations and simple tricks that
+[00:16] I have made for this project, I will also answer the question if many draw calls are
+[00:20] bad by reducing 3600 draw calls to only one, the answer might just surprize you.
+[00:26] We will start from around 20 FPS but with a good rendering foundation, and I will apply
+[00:31] 3 optimization techniques on top, including a custom GPU geometry memory arena, to see how far we can get, so let's go.
+[00:40] The first thing that I wanted to optimize very well was the block renderer.
+[00:44] Because that's the fist building block of Minecraft.
+[00:45] All of the other algorithms and datastructures that will optimize the game will come on top.
+[00:51] So let's start with this and than I'll add other optimizations.
+[00:55] This is the geometry that I want to render, as I explained in the first video, it is important
+[01:00] to not render faces that are hidden by other blocks, so you actually don't want to draw
+[01:05] an entire cube all the time, but rather faces of cubes.
+[01:08] And this lead to a very interesting optimization.
+[01:11] So normally when rendering you would send the geometry that you want to draw to the
+[01:15] gpu, like for example I would send the shape of this face, and than you would use what
+[01:20] is called a uniform to specify a position for the entire object in the world.
+[01:25] But we can do better.
+[01:27] So what I realized however is that in Minecraft I always have the same geometry, one of 6
+[01:31] possible faces, the only thing that differs is the position and the material.
+[01:36] So I flipped the rendering process around.
+[01:38] The process works like this: I can only render quads of predefined shapes, and for each quad
+[01:43] I have to specify the shape, the texture to apply, the position, the torchlight the sun lights, and some flags.
+[01:51] Now for the shape and the texture I can just use a 16-bit index for each getting me to one int so far.
+[01:57] For the positions I need a full int for the x and z direction but for the y the build
+[02:03] limit is very small so I don't really need the top 16 bytes.
+[02:07] For the lights, the maximum light value is 15 so I just need 4 bytes for each light type,
+[02:13] that can be placed here, leaving me with another 8 bytes for the flags.
+[02:18] So I managed to fit the entire information about one face in just 4 ints, remember this
+[02:22] because I will return to this number in a seccond, and keep in mind that usually people
+[02:26] would waste that only to encode position, I managed to encode both position shape material and even some flags here.
+[02:33] Now this data is sent as a vertex array but I am doing instance rendering.
+[02:38] So I am drawing 4 vertexes, for each face.
+[02:40] And this data is configured to be the same for the entire face, so nothing changes per
+[02:44] vertex except the vertex id, that's why I said that I flipped the rendering process around.
+[02:49] And because I managed to fit all of the data in only 4 ints, this actually means one attribute
+[02:53] or one cache line so this can only be extremely good for performance.
+[02:57] I calculate the actual shape and the normals in the vertex shader.
+[03:01] This is just a matter of putting all of the possible geometry in a buffer, than all I
+[03:05] need to do is to index the correct position taking into account the face shape and the curent vertex id.
+[03:12] Now I calculate the normals on the fly and this helps with the dynamic geometry, and
+[03:16] to be fair I don't think it costs that much to calculate.
+[03:19] I will mention that I didn't use a geometry shader because they are very slow apparently,
+[03:23] and it turns out that I didn't need it in the end.
+[03:27] And to animate the geometry is preety easy, I just use a different face index to specify
+[03:31] that I want to animate that face and than I just apply some functions in the vertex shader.
+[03:37] This gets us to here, at around 20 FPS at a render distance of 60 by 60 chunks.
+[03:42] Now there is one last hidden secret here that I have found to be very interesting and it
+[03:48] has to do with the index buffer or the way you draw your geometry.
+[03:52] You see I never quite got the point of the index buffer, Let's say we have a cube, with
+[03:57] an index buffer you only have to send 8 vertexes instead of 36, and this seems nice except
+[04:03] that in practice once you need a different normal for each face you actualy still have to send 24 vertexes.
+[04:08] And in my case an index buffer would't help me in any way because I am not even sending different data per vertex.
+[04:15] And here is why optimizations are difficult, because they have many hidden secrets.
+[04:20] So apparently whenever you use an index buffer, each vertex that you reuse has to be processed
+[04:25] only once, in the best case.
+[04:27] And this also applies when using things like triangle strips or triangle fans.
+[04:31] So instead of rendering 2 triangles, I render a triangle fan, and this means that the vertex
+[04:36] shader has to run only 4 times instead of 6, reusing the shared vertexes.
+[04:41] And this gets us to the present moment at around 30 fps.
+[04:45] So now let's apply some other 3 optimizations but before that I want to remind you that
+[04:50] it is very important to always measure and have systems to help you with that.
+[04:54] In the episode about shaders, I showed this tool that shows how much time each system takes.
+[04:59] Now I also added this tool to show me how chunks are loaded and take a look at that,
+[05:03] some chunks get recreated multiple times.
+[05:05] This has to do with the light system updates and it clearly is a thing to optimize but
+[05:10] I hever would have noticed it without this tool.
+[05:13] Ok now, the first 2 optimizations are related in a way and they have to do with overdraw.
+[05:19] I have an expensive pixel shader so If I am drawing a nice thing here and then another
+[05:24] thing comes on top, I waste a lot of time.
+[05:27] This is called overdraw.
+[05:28] How do I know if my pixel shader is expensive?
+[05:32] I test it of chourse, If I disable fancy shaders, we get from 30 FPS to something like 45.
+[05:37] Now a trick to reduce overdraw is sort the chunks, from the closest to the farthest,
+[05:43] and this works because things that are closer to the player are more lickely to end up on the screen.
+[05:48] And luckily, we already have the chunks sorted because we need them to be sorted when drawing the transparent geometry.
+[05:54] So we can have this optimization for free.
+[05:57] Now this doesn't boost the FPS very much, however, maybe only in some cases.
+[06:01] so let's try something even better.
+[06:03] Z pre-pass.
+[06:04] This is a very easy optimization and I want to make a tutorial about it so subscribe to not miss that out.
+[06:09] But basically, I render the entire geometry first, but only to the depth buffer, and than
+[06:14] I render it again but this time I change the depth test so that it will only render fragments
+[06:19] that end up exactly where they are in the depth test.
+[06:22] This reduces overdraw to 0, but at the cost of having to process the geometry of the schene twice.
+[06:28] And if the complexity of the shcene is more expensive than the pixel shader this can actually
+[06:32] decrease the fps, and on its own it does seem to increase the FPS but when combined with
+[06:38] the geometry sorting it does nothing and it even decreases is at high render distances so it has to go.
+[06:45] And finally we get to what is sometimes called unified geometry.
+[06:49] But I will quickly mention that as last time, you will be able to vote on what should the
+[06:53] next Minecraft clone video be on so make sure to subscribe fast to not miss that pool.
+[06:58] Ok so you probably have heared that issuing many draw calls and having many VAOs is bad for performance.
+[07:07] And a firend of mine that is very good with GPU programming told me that nowadays that's not true.
+[07:12] But than, I saw that there are mods that allow Minecraft to have insane render distances,
+[07:17] at better FPS than my clone, that felt personal.
+[07:20] So I tried to optimize this because right now I have one separate VAO for each chunk
+[07:25] so this schene binds 3600 different VAOs and issues 3600 draw calls.
+[07:32] So to optimize it I created a single unified geometry pool.
+[07:35] Inside I store all of the chunks data and this also meant that I had to create an allocator for it.
+[07:41] This fortunatelly wasn't that difficult.
+[07:42] I just have a linked list on the CPU to encode the used memory blocks.
+[07:47] and an unordered map that points to the list elements for fast acces.
+[07:51] Finally, I have to bind only one VAO and issue one big indirect draw call using glMultiDrawElementsIndirect.
+[07:58] And after this optimization, the performance improvement is... none.
+[08:03] I'm serious it is literally 0.
+[08:06] So how is that possible?
+[08:07] We're talking reducing 3600 draw calls and VAO binds to only one and no FPS difference.
+[08:14] Well this are the things to consider.
+[08:17] First of all, yes it is indeed a small but visible improvement on the CPU usage when using only one draw call.
+[08:24] The FPS doesn't change tho because the CPU is not the bottleneck here but maybe for a
+[08:28] slowe CPU this will make a difference.
+[08:30] Also, for an older graphics card or a less powerfull one, this could still make a difference.
+[08:35] Now for a modern GPU the optimal way to do things is to bind your stuff first and than issue draw calls.
+[08:42] If the things you are drawing are very small, the GPU will render them before you have time
+[08:46] to send new data, waisting time waiting.
+[08:49] But in a normal use case that won't happen.
+[08:51] And since I use bindless textures, I don't bind any resource in between draw calls.
+[08:55] So there you have it this is the conclusion, and if you are not impressed, you have to
+[08:59] keep in mind that there are still many important optimizations that I still have't talked about
+[09:03] like frustum culling or draw chunks only in a circular radius, or optimizing the very
+[09:09] expensive screen space reflections that I have right now, and also that this render
+[09:14] distance is equivalent to the max 32 render distance in vanilla Minecraft, so running
+[09:18] Minecraft at max render settings with shaders on at almost a playable FPS is a good achievement
+[09:24] but again there are many things to be added and many things to be talked about in the next videos.
+[09:30] So don't forget about voting for the next video and until then check out another video from my channel.
+[09:35] See you!

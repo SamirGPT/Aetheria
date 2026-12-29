@@ -13,7 +13,10 @@ enum CreatureType : uint8_t {
     CR_LUMIBICHE = 1, // Lumibiche (passif volant lumineux)
     CR_RODEUR = 2,    // Rôdeur d'Ombre (hostile terrestre)
     CR_VOLANCIEL = 3, // Volanciel (hostile volant)
-    CR_DROP = 4       // Objet au sol
+    CR_DROP = 4,      // Objet au sol
+    CR_LIEVRE = 5,    // Lièvre d'Éther (petit passif bondissant : plaines, savane, toundra)
+    CR_CERF = 6,      // Cerf des Brumes (grand passif : forêts, taïgas, cerisiers)
+    CR_PAPILLON = 7   // Papillon de Sève (minuscule passif ornemental : fleurs et clairières)
 };
 
 struct Entity {

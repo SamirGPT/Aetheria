@@ -16,7 +16,7 @@ namespace aetheria {
 
 class AudioDevice;
 
-enum class GameState : uint8_t { Title, Loading, Playing, Paused, Inventory, Dead, Settings, Worlds, WorldSeed };
+enum class GameState : uint8_t { Title, Loading, Playing, Paused, Inventory, Dead, Settings, Worlds, WorldSeed, Atlas, Commands, Stats };
 enum class InvTab : uint8_t { Bag = 0, Craft, Echo, Creative };
 
 // Identifiants d'actions UI (boutons tactiles et menus)
@@ -31,10 +31,11 @@ enum ButtonId : int {
     BTN_INV_SLOT_BASE = 500, BTN_RECIPE_BASE = 600, BTN_PALETTE_BASE = 700,
     BTN_SET_FOV_MINUS = 810, BTN_SET_FOV_PLUS, BTN_SET_DIST_MINUS, BTN_SET_DIST_PLUS,
     BTN_SET_TOUCHSENS_MINUS, BTN_SET_TOUCHSENS_PLUS, BTN_SET_MOUSE_MINUS, BTN_SET_MOUSE_PLUS,
-    BTN_SET_TOUCHMODE = 830,
+    BTN_SET_TOUCHMODE = 830, BTN_SET_INVERTY = 832, BTN_SET_LOD = 833, BTN_SET_FX = 834,
     BTN_WORLD_SLOT_BASE = 840, BTN_WORLD_PLAY_BASE = 844, BTN_WORLD_NEW_BASE = 848,
     BTN_WORLD_DEL_BASE = 852, BTN_WORLDS_CLOSE = 856,
     BTN_SEED_DIGIT_BASE = 860, BTN_SEED_CLEAR = 870, BTN_SEED_RANDOM = 871, BTN_SEED_OK = 872, BTN_SEED_BACK = 873,
+    BTN_ATLAS = 880, BTN_COMMANDS = 881, BTN_STATS = 882, BTN_SUB_CLOSE = 883,
 };
 
 enum TouchButtonId : int { TB_ATTACK = 1, TB_USE, TB_JUMP, TB_DESCEND, TB_INTERACT };
@@ -138,7 +139,7 @@ public:
     void setFood(float f) { food_ = clampf(f, 0, 100); }
     void setCold(float c) { cold_ = clampf(c, 0, 100); }
     void setSeve(float s) { seve_ = clampf(s, 0, 100); }
-    void setRenderDistance(int r) { renderDist_ = std::clamp(r, 2, 8); saveSettings(); }
+    void setRenderDistance(int r) { renderDist_ = std::clamp(r, 2, MAX_RENDER_DIST); saveSettings(); }
     // Hooks de test (harnais hôte) : le rendu peut être différé pour accélérer les simulations.
     void setRenderEnabledForTest(bool e) { renderEnabled_ = e; }
     void renderNowForTest() { render(); }
@@ -153,6 +154,20 @@ public:
     void setMouseSensitivity(float s) { mouseSens_ = clampf(s, 0.4f, 2.0f); saveSettings(); }
     int touchControlsMode() const { return touchMode_; } // 0 auto, 1 toujours, 2 masqué
     void setTouchControlsMode(int m);
+    bool invertY() const { return invertY_; }
+    void setInvertY(bool v) { invertY_ = v; saveSettings(); }
+    bool horizonLod() const { return horizonLod_; }
+    void setHorizonLod(bool v) { horizonLod_ = v; saveSettings(); }
+    bool ambienceFx() const { return ambienceFx_; }
+    void setAmbienceFx(bool v) { ambienceFx_ = v; saveSettings(); }
+    // Statistiques de la session (menu Statistiques & harnais)
+    uint32_t blocksMined() const { return blocksMined_; }
+    uint32_t blocksPlaced() const { return blocksPlaced_; }
+    uint32_t mobsDefeated() const { return mobsDefeated_; }
+    uint32_t deaths() const { return deaths_; }
+    uint32_t creaturesSpawned() const { return entities_.totalSpawned(); }
+    float distanceWalked() const { return distanceWalked_; }
+    float playTime() const { return playTime_; }
     void resetSettings();
     std::string settingsPath() const { return saveDir_ + "/aetheria_settings.cfg"; }
     // --- multi-mondes ---
@@ -169,6 +184,7 @@ public:
     void openSettings();
     void openWorlds();
     void openSeedEditor(int slot);
+    void openSubScreen(GameState s); // Atlas, Commandes ou Statistiques
     int uiScaleInt() const { return int(uiScale_ + 0.5f); }
     int uiWidth() const { return int(uiW_); }
     int uiHeight() const { return int(uiH_); }
@@ -275,6 +291,9 @@ private:
     void renderSettings();
     void renderWorlds();
     void renderWorldSeed();
+    void renderAtlas();
+    void renderCommands();
+    void renderStats();
     void drawButtons(int styleFilter);
     void drawButton(const UIButton& b);
     void drawPanel(float x, float y, float w, float h, uint32_t accent = 0xFFD9B36Au);
@@ -318,6 +337,9 @@ private:
     float touchSens_ = 1.0f;
     float mouseSens_ = 1.0f;
     int touchMode_ = 1; // 1 = toujours visibles (tactile), 0 = auto, 2 = masqués
+    bool invertY_ = false;
+    bool horizonLod_ = true;
+    bool ambienceFx_ = true;
     int currentSlot_ = 1;
     int selectedWorldSlot_ = 1;
     int seedEditSlot_ = 1;
@@ -328,6 +350,9 @@ private:
     std::array<WorldSlotInfo, SAVE_SLOTS> worldInfos_{};
     // Découverte des biomes & chaleur des flammes
     uint32_t discoveredBiomes_ = 0;
+    // Statistiques de session
+    uint32_t blocksMined_ = 0, blocksPlaced_ = 0, mobsDefeated_ = 0, deaths_ = 0;
+    float distanceWalked_ = 0.0f, playTime_ = 0.0f;
     int lastBiome_ = -1;
     float biomeCheckTimer_ = 0.0f;
     bool nearWarmth_ = false;
