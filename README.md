@@ -21,6 +21,7 @@ Version actuelle : **0.6.0 « Renaissance »** (`releases/Aetheria-v0.6.0.apk`, 
 
 ## Téléchargement
 
+- **Release GitHub avec tous les APK joints** : [github.com/SamirGPT/Aetheria/releases/tag/v0.6.0-renaissance](https://github.com/SamirGPT/Aetheria/releases/tag/v0.6.0-renaissance)
 - **APK signé prêt à installer** : [`releases/Aetheria-v0.6.0.apk`](releases/Aetheria-v0.6.0.apk) (2 163 738 octets, versionCode 7, Android 7.0+ arm64-v8a)
 - **SHA-256** : `3eb4e211918d908fd3437a0f752d1c249885a3af0a5437a0c593e7aea53487e4`
 - **Tous les jalons** : `releases/Aetheria-v0.1.0.apk` … `releases/Aetheria-v0.6.0.apk`
