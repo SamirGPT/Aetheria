@@ -4,6 +4,28 @@ Jeu original de survie et de construction voxel pour Android (arm64-v8a, API 24+
 
 Version actuelle : **0.6.0 « Renaissance »** (`releases/Aetheria-v0.6.0.apk`, versionCode 7, nouveau tag `v0.6.0-renaissance` ; le jalon précédent reste accessible au tag `v0.6.0`, versionCode 6).
 
+> **Projet open source (licence MIT)** : le code C++23 complet, les scripts de build et tous les APK sont publiés sur GitHub — **[github.com/SamirGPT/Aetheria](https://github.com/SamirGPT/Aetheria)** — pour que chacun puisse étudier, améliorer, modifier et redistribuer le jeu librement. Voir [Téléchargement](#téléchargement) et [Licence](#licence).
+
+## Aperçu en images
+
+| | |
+|---|---|
+| ![Écran titre](docs/screenshots/titre.png) | ![Jeu de jour](docs/screenshots/jeu-jour.png) |
+| *Écran titre à l'heure dorée* | *Prairie, forêt d'ambre et reliefs au petit matin* |
+| ![Horizon LOD](docs/screenshots/horizon-lod.png) | ![Crépuscule](docs/screenshots/crepuscule.png) |
+| *Horizon lointain (LOD) : rivière, forêt, désert et mer* | *Crépuscule sur les montagnes* |
+| ![Aurores boréales](docs/screenshots/aurores.png) | ![Nouvelles créatures](docs/screenshots/creatures.png) |
+| *Nuit lunaire et aurores boréales* | *Lièvre d'Éther, Cerf des Brumes et Papillon de Sève* |
+| ![Atlas des biomes](docs/screenshots/atlas.png) | ![Commandes](docs/screenshots/commandes.png) |
+| *Atlas des 12 biomes* | *Écran Commandes (clavier/souris, tactile, manette)* |
+
+## Téléchargement
+
+- **APK signé prêt à installer** : [`releases/Aetheria-v0.6.0.apk`](releases/Aetheria-v0.6.0.apk) (2 163 738 octets, versionCode 7, Android 7.0+ arm64-v8a)
+- **SHA-256** : `3eb4e211918d908fd3437a0f752d1c249885a3af0a5437a0c593e7aea53487e4`
+- **Tous les jalons** : `releases/Aetheria-v0.1.0.apk` … `releases/Aetheria-v0.6.0.apk`
+- **Reconstruire soi-même** : voir [Construction et APK](#construction-et-apk) (aucun Gradle ni Android Studio requis ; Termux + clang + aapt2 suffisent)
+
 ## Identité et mécanique originale : le Tissage d'Écho
 
 - **Survie** : santé, faim, Sève (ressource d'Aetheria) et froid lunaire. La nuit, hors d'un abri, d'un dôme ou d'une flamme proche, le froid monte ; à 99 il gèle et ronge la santé. La faim à zéro fait fondre la santé. La journée complète dure 15 minutes (900 s) : jour, crépuscule, nuit lunaire.
@@ -115,3 +137,9 @@ Dernier résultat : **433 réussis, 0 échoué** (44,2 s ; 434 lorsque le premie
 - Audio non vérifiable à l'oreille dans le harnais hôte (OpenSL ES n'est actif que sur Android).
 - La sauvegarde binaire reste en version 1 (pas de nom de monde personnalisé) ; les mondes sont identifiés par leur emplacement et leur graine.
 - Greedy meshing et rendu indirect (`glMultiDrawElementsIndirect`) étudiés dans les vidéos mais non implémentés (gain jugé incertain face au risque de régression) ; tri des chunks, LOD, sommets compacts et culling frustum retenus.
+
+## Licence
+
+Projet publié sous **licence MIT** (voir [`LICENSE`](LICENSE)) : vous pouvez utiliser, copier, modifier, fusionner, publier, distribuer, sous-licencier et/ou vendre des copies du logiciel, à condition de conserver l'avis de copyright et la licence. Le logiciel est fourni « tel quel », sans garantie.
+
+Les contributions, correctifs, nouveaux biomes, créatures, optimisations ou traductions sont les bienvenus via des *issues* et des *pull requests* sur GitHub.
