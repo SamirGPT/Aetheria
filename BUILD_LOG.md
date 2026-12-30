@@ -204,3 +204,12 @@ adb install -r ~/voxel-engine/releases/Aetheria-v0.6.0.apk
 # inconnues pour l'application concernée. (Même fichier que releases/Aetheria-v0.6.0.apk,
 # SHA-256 3eb4e211918d908fd3437a0f752d1c249885a3af0a5437a0c593e7aea53487e4.)
 ```
+
+## Publication GitHub (30 décembre 2026)
+
+- Dépôt public : **https://github.com/SamirGPT/Aetheria** (compte `SamirGPT`, branche par défaut `main`, licence MIT, description et 10 topics configurés).
+- Contenu publié : arbre complet (`src/`, `android/`, `scripts/`, `tools/`, `docs/`, `releases/`, `README.md`, `BUILD_LOG.md`, `LICENSE`, `docs/screenshots/`), 6 APK versionnés et 7 tags (`v0.1.0` → `v0.6.0`, `v0.6.0-renaissance`).
+- Release **`v0.6.0-renaissance`** : https://github.com/SamirGPT/Aetheria/releases/tag/v0.6.0-renaissance — les 6 APK sont joints en pièces ; l'APK `Aetheria-v0.6.0.apk` téléchargé publiquement a été vérifié : 2 163 738 octets, SHA-256 `3eb4e211918d908fd3437a0f752d1c249885a3af0a5437a0c593e7aea53487e4`, identique à `releases/Aetheria-v0.6.0.apk`.
+- Commits de préparation/publication : `2d2b547` (licence MIT, galerie de captures, section Téléchargement), `d8ef7bf` (lien vers la release).
+- Aucun jeton ni secret n'est présent dans le dépôt, l'historique ou la configuration Git ; le jeton local temporaire a été supprimé après usage. Les jetons collés dans la conversation doivent être révoqués par le propriétaire.
+- Rappel : le keystore `android/aetheria.keystore` (mot de passe `aetheria`) est volontairement public — clé de développement à remplacer pour une publication sur un store.
